@@ -1907,7 +1907,7 @@ def translate_job(cfg: dict):
                     "(missing api_base)"
                 )
         else:
-            cli = _build_openai_for_task(main_task)
+            cli = _build_openai_for_task(main_task).with_options(max_retries=0)
 
         # 兜底翻译任务配置：完全解耦主翻译模型
         fallback_task = _get_llm_task_config(
@@ -1933,7 +1933,7 @@ def translate_job(cfg: dict):
         else:
             # 如果单独指定了 api_base / api_key，则允许使用完全不同的后端
             try:
-                fallback_cli = _build_openai_for_task(fallback_task)
+                fallback_cli = _build_openai_for_task(fallback_task).with_options(max_retries=0)
             except ValueError:
                 # 若兜底任务缺少凭据，则回退到主客户端 + 模型名
                 fallback_cli = cli
@@ -1980,12 +1980,13 @@ def translate_job(cfg: dict):
                         need = (amount - self.tokens) / self.refill
                     _t.sleep(min(0.25, max(need, 0.02)))
 
-        req_bucket = TokenBucket(capacity=float(rpm_limit), refill_per_sec=float(rpm_limit) / 60.0)
+        # Smooth requests rather than allowing a full-minute burst.
+        req_bucket = TokenBucket(capacity=1.0, refill_per_sec=float(rpm_limit) / 60.0)
         tok_bucket = TokenBucket(capacity=float(tpm_limit), refill_per_sec=float(tpm_limit) / 60.0)
 
         def do_one(idx: int, seg: str) -> tuple[int, str]:
-            req_bucket.acquire(1.0)
             if main_provider == "deeplx":
+                req_bucket.acquire(1.0)
                 out = deeplx_translate_single(
                     deeplx_api_base,
                     deeplx_api_key,
@@ -2001,6 +2002,7 @@ def translate_job(cfg: dict):
             except Exception:
                 est_tokens = 128
             tok_bucket.acquire(float(est_tokens))
+            req_bucket.acquire(1.0)
             out = qwen_translate_single(cli, trans_model, seg, timeout=translate_timeout)
             return idx, out
 
@@ -2063,8 +2065,8 @@ def translate_job(cfg: dict):
                     except Exception:
                         est_tokens = 128
                     try:
-                        req_bucket.acquire(1.0)
                         tok_bucket.acquire(float(est_tokens))
+                        req_bucket.acquire(1.0)
                     except Exception:
                         pass
                     try:
