@@ -489,6 +489,10 @@ def list_unseen(client: IMAPClient, folder: str, exclude_auto_generated: bool = 
     return uids
 
 def has_linked_reply(client: IMAPClient, folder: str, orig_msgid: str, prefix: str) -> bool:
+    """Find an existing translation linked to the original Message-ID."""
+    orig_id = str(orig_msgid or '').strip()
+    if not orig_id:
+        return False
     client.select_folder(folder)
     try:
         uids = client.search(['ALL'])
@@ -501,7 +505,9 @@ def has_linked_reply(client: IMAPClient, folder: str, orig_msgid: str, prefix: s
     for uid in data:
         hdr = BytesParser(policy=policy.default).parsebytes(data[uid][b'BODY[HEADER]'])
         sub = str(hdr.get('Subject','') or '')
-        if sub.startswith(prefix) and hdr.get('X-Linked-Message-Id','') == orig_msgid:
+        # MIME folding can leave leading whitespace in this custom header.
+        linked_id = str(hdr.get('X-Linked-Message-Id', '') or '').strip()
+        if sub.startswith(prefix) and linked_id == orig_id:
             return True
     return False
 

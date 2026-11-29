@@ -131,7 +131,8 @@ class InboxSummaryCoordinationTests(unittest.TestCase):
     def task_config(self, cfg, task_name, **kwargs):
         return {'provider': 'audit', 'model': task_name, 'mock': task_name.startswith('translate'),
                 'enable_thinking': False, 'thinking_budget': 0, 'timeout_seconds': 1,
-                'prompt_file': str(self.root / 'missing-prompt'), 'expect_json': True}
+                'prompt_file': str(self.root / 'missing-prompt'), 'expect_json': True,
+                'use_responses_api': False, 'max_output_tokens': None}
 
     def key(self, uid=None):
         return str(self.box.messages[uid or self.uid]['Message-ID'])
@@ -255,13 +256,45 @@ class InboxSummaryCoordinationTests(unittest.TestCase):
         self.assertIn(self.key(), jobs._load_summarized_inbox())
 
     def test_new_translation_then_summary_then_idempotent_archive(self):
+        orig = self.box.messages[self.uid]
+        orig.replace_header('Message-ID', '<' + 'x' * 50 + '@example.invalid>')
         jobs.translate_job(self.cfg)
         self.assertNotIn(self.uid, self.box.seen)
         self.assertEqual(self.box.archived, [])
-        jobs.summarize_job(self.cfg)
-        jobs.translate_job(self.cfg)
-        self.assertEqual(len(self.box.outputs), 2)
+
+        # Use a production-length ID so EmailMessage folds the custom header.
+        reply = self.box.messages[self.box.outputs[0]]
+        self.assertNotEqual(str(reply['X-Linked-Message-Id']), self.key())
+        self.assertEqual(str(reply['X-Linked-Message-Id']).strip(), self.key())
+
+        with patch.object(jobs, 'translate_html_inplace', wraps=jobs.translate_html_inplace) as render:
+            jobs.translate_job(self.cfg)  # summary still pending
+            self.assertEqual(len(self.box.outputs), 1)
+            self.assertNotIn(self.uid, self.box.seen)
+            self.assertEqual(self.box.archived, [])
+            jobs.summarize_job(self.cfg)
+            jobs.translate_job(self.cfg)  # archive now that summary is complete
+            render.assert_not_called()
+        self.assertEqual(len(self.box.outputs), 2)  # one translation, one summary
         self.assertEqual(self.box.archived, [self.uid])
+
+    def test_linked_reply_requires_a_matching_nonblank_id_and_prefix(self):
+        orig_id = self.key()
+        other_id = '<different@example.invalid>'
+        prefix = self.cfg.get('prefix', {}).get('translate', '[\u673a\u5668\u7ffb\u8bd1]')
+        for subject, linked, target, expected in (
+            (prefix + ' audit', orig_id, ' ' + orig_id + '\t', True),
+            (prefix + ' audit', other_id, orig_id, False),
+            ('Unrelated reply', orig_id, orig_id, False),
+            (prefix + ' audit', None, orig_id, False),
+            (prefix + ' audit', None, '', False),
+        ):
+            with self.subTest(subject=subject, linked=linked, target=target):
+                box = Mailbox()
+                reply = jobs.build_email(subject, 'audit@example.invalid', 'audit@example.invalid',
+                                         '<html>audit</html>', None, in_reply_to=linked)
+                box.append(box, 'INBOX', reply)
+                self.assertEqual(jobs.has_linked_reply(box, 'INBOX', target, prefix), expected)
 
     def test_translation_only_mail_retains_existing_cleanup(self):
         self.box.messages[self.uid].replace_header('Subject', 'Only translate this alert')
