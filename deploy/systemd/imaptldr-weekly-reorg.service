@@ -1,0 +1,17 @@
+[Unit]
+Description=imapTLDR weekly machine reorganization
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=mailbot
+Group=mailbot
+WorkingDirectory=/opt/imapTLDR
+ExecStart=/opt/imapTLDR/.venv/bin/python -m mailbot.weekly_reorg --deliver
+Environment=PYTHONDONTWRITEBYTECODE=1
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+Nice=5
+TimeoutStartSec=8h

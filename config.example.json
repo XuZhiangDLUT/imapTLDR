@@ -41,6 +41,48 @@
                       "follow_translate_interval":  true,
                       "save_summary_json":  true
                   },
+    "paper_links": {
+        "enabled": false,
+        "web_search": true,
+        "summary_budget_seconds": 40,
+        "per_group_seconds": 18
+    },
+    "reorg": {
+      "enabled": false,
+      "folders": [
+        "AdvMaterial",
+        "AFM",
+        "TWS",
+        "CompositeStruct",
+        "Adv.Sci.",
+        "IJMS",
+        "JSV",
+        "Eur.J.Mech.",
+        "JMPS",
+        "IJSS",
+        "IJIE",
+        "OceanEng",
+        "Nature",
+        "APS Extended",
+        "IJNME",
+        "EML",
+        "Science",
+        "PNAS",
+        "ES",
+        "CMAME",
+        "NLDyna",
+        "ComputerStruct",
+        "AMS",
+        "CompMech",
+        "SMO",
+        "ShockWaves"
+      ],
+      "cards_per_volume": 25,
+      "concurrency": 6,
+      "timeout_seconds": 90,
+      "chunk_chars": 18000,
+      "link_seconds": 65
+    },
     "llm":  {
                 "mock":  true,
                 "linuxdo":  {
@@ -60,6 +102,7 @@
                              "model":  "gemini-2.5-pro"
                          },
                 "tasks":  {
+                  "reorg": {"provider": "openai", "model": "gpt-6-luna", "use_responses_api": true, "reasoning_effort": "high", "timeout_seconds": 90, "max_output_tokens": 16384},
                               "summarize_job":  {
                                                     "provider":  "siliconflow",
                                                     "model":  "deepseek-ai/DeepSeek-V3.2-Exp",

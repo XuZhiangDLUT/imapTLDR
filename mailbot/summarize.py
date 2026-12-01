@@ -17,7 +17,7 @@ from .jobs import (
     deepseek_summarize,
     _get_llm_task_config,
     _build_openai_for_task,
-    _article_card_html,
+    _summary_paper_link_renderer,
 )
 from .utils import rough_token_count
 
@@ -27,7 +27,7 @@ logger = logging.getLogger("mailbot")
 def summarize_once(cfg: dict, folder: str | None = None, batch: int = 5):
     imap = cfg["imap"]
     folder = folder or imap.get("folder", "INBOX")
-    exclude = [cfg.get("prefix", {}).get("translate", "[机器翻译]"), cfg.get("prefix", {}).get("summarize", "[机器总结]")]
+    exclude = [cfg.get("prefix", {}).get("translate", "[机器翻译]"), cfg.get("prefix", {}).get("summarize", "[机器总结]"), "[机器重整]"]
     sum_cfg = cfg.get("summarize", {})
     save_summary_json = bool(sum_cfg.get("save_summary_json", True))
     client = connect(imap["server"], imap["email"], imap["password"], port=imap.get("port", 993), ssl=True)
@@ -75,6 +75,7 @@ def summarize_once(cfg: dict, folder: str | None = None, batch: int = 5):
         thinking_budget = int(task["thinking_budget"])
         reasoning_effort = task.get("reasoning_effort")
         use_mock = bool(task["mock"])
+        render_final_cards = _summary_paper_link_renderer(cfg, use_mock=use_mock)
         prompt_path = Path(task.get("prompt_file") or "Prompt.txt")
         prompt = prompt_path.read_text(encoding="utf-8") if prompt_path.exists() else "Summarize in Chinese."
         cli = _build_openai_for_task(task)
@@ -189,6 +190,8 @@ def summarize_once(cfg: dict, folder: str | None = None, batch: int = 5):
                         provider=provider_kind,
                         stream=bool(task.get("stream", False)),
                         reasoning_effort=reasoning_effort,
+                        max_output_tokens=task["max_output_tokens"],
+                        use_responses_api=task["use_responses_api"],
                     )
                     if summ != "(summary timeout or error)":
                         break
@@ -259,13 +262,9 @@ def summarize_once(cfg: dict, folder: str | None = None, batch: int = 5):
                         entry[key] = meta_extra[key]
             submitted_entries.append(entry)
             # prefer JSON → render cards; else keep raw summary
-            if parsed and isinstance(parsed.get("articles"), list):
-                cards = []
-                for a in parsed["articles"][:12]:
-                    if not isinstance(a, dict):
-                        continue
-                    cards.append(_article_card_html(a))
-                rendered = ''.join(cards)
+            if isinstance(parsed, dict) and isinstance(parsed.get("articles"), list):
+                cards = [a for a in parsed["articles"][:12] if isinstance(a, dict)]
+                rendered = render_final_cards(cards, html)
                 if not rendered:
                     # 当没有任何相关文章时，优先展示模型给出的原因说明
                     reason = (parsed.get("no_match_reason") or "").strip() if isinstance(parsed, dict) else ""

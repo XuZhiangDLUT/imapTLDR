@@ -189,3 +189,28 @@ run.py                   # CLI 入口，支持 summarize / summarize_job
 ## 许可证
 
 本仓库仅供个人学习与研究，请勿用于违反邮箱服务条款的场景。如需商用或二次分发，请事先征得作者许可。
+
+### Weekly machine reorganization
+
+The VPS units in `deploy/systemd/` run `python -m mailbot.weekly_reorg --deliver`
+every Tuesday at 08:00 Asia/Shanghai. `reorg.enabled` is false in the example config;
+configure `llm.tasks.reorg` with a Responses-capable model (the deployed choice is
+`openai / gpt-6-luna`). The production job has an independent process and lock.
+
+- Source scope: unread self-generated machine summaries, translations, and legacy
+  or weekly digests in INBOX and the configured journal allowlist. A folder with
+  only current-format unread digests is left alone until there is new content.
+- Run `python -m mailbot.weekly_reorg --inspect` to check source counts without
+  model calls. `--preview --folder INBOX --folder AFM --limit 5` runs a read-only
+  sample with the model and link resolver; neither preview mode writes mail.
+- Relevant titles are deduplicated per folder. All matching cards are delivered in
+  numbered volumes, normally 25 cards each; there is no maximum volume count.
+  A source with no matching cards is left unread and not reprocessed unchanged.
+- The job records intent in `data/weekly_reorg.sqlite3` before APPEND, verifies
+  all exact generated Message-IDs and the unread flags, and only then marks the
+  contributing sources. A lost APPEND acknowledgement is reconciled by UID and
+  exact headers; an indeterminate outcome holds the folder rather than resending.
+  The job does not move or delete mail. Do not remove pending state to retry.
+- `paper_links.enabled` turns on link enrichment for both timed and one-shot
+  summaries. Weekly reorganization uses the same resolver/cache and shows a
+  Google Scholar search link when a paper page cannot be independently verified.

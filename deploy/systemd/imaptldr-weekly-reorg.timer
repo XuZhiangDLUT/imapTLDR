@@ -1,0 +1,11 @@
+[Unit]
+Description=imapTLDR weekly reorganization, Tuesday 08:00 Asia/Shanghai
+
+[Timer]
+OnCalendar=Tue *-*-* 08:00:00 Asia/Shanghai
+AccuracySec=1s
+Persistent=true
+Unit=imaptldr-weekly-reorg.service
+
+[Install]
+WantedBy=timers.target

@@ -1,8 +1,10 @@
 from __future__ import annotations
-from bs4 import BeautifulSoup, NavigableString
+from bs4 import BeautifulSoup, NavigableString, Tag
 import logging
 from copy import deepcopy
 from premailer import transform as inline_css
+
+from .paper_links import _article_source_hint, _parts
 
 # Immersive translation inspired by old-immersive-translate
 # 1) Detect main content container (by words coverage)
@@ -619,127 +621,126 @@ def inject_bilingual_html_linewise(html: str, translate_batch):
     return str(soup)
 
 
-# In-place: translate text nodes only, keep DOM unchanged
+# In-place rendering preserves title and link text as atomic units.
+_TITLE_TAGS = frozenset(('h1', 'h2', 'h3', 'h4', 'h5', 'h6'))
+_INPLACE_SKIP = frozenset(('head', 'script', 'style', 'svg', 'form', 'button', 'noscript', 'textarea', 'code', 'pre'))
+_TITLE_MARK = 'data-translationunit'
+_CJK = re.compile(r'[\u3400-\u9fff]')
+
+
+def _inplace_blocked(tag, *, protect_titles=False):
+    while getattr(tag, 'name', None):
+        if (tag.name in _INPLACE_SKIP or tag.has_attr(MARK_ATTR) or tag.has_attr('hidden')
+                or str(tag.get('translate', '')).lower() == 'no'
+                or NOTRANSLATE_CLASS in (tag.get('class') or ())):
+            return True
+        if protect_titles and (tag.name == 'a' or tag.name in _TITLE_TAGS):
+            return True
+        tag = tag.parent
+    return False
+
+
+def skip_inplace_text(parent):
+    """Protect titles and anchors from both ordinary and repeated-span injection."""
+    return _inplace_blocked(parent, protect_titles=True)
+
+
+def _adjacent_mark(node, kind, *, unit=None):
+    sibling = node.next_sibling
+    while isinstance(sibling, NavigableString) and not str(sibling).strip():
+        sibling = sibling.next_sibling
+    return (isinstance(sibling, Tag) and sibling.get(MARK_ATTR) == kind
+            and (unit is None or sibling.get(_TITLE_MARK) == unit))
+
+
+def _title_text(tag):
+    if tag.find(attrs={MARK_ATTR: True}) or tag.find(_INPLACE_SKIP):
+        return ''
+    # Inline formatting (including sup/sub) must not create word boundaries.
+    bits = (str(node) if type(node) is NavigableString else ' ' if getattr(node, 'name', None) == 'br' else ''
+            for node in tag.descendants)
+    return ' '.join(''.join(bits).split())
+
+
+def _is_title_unit(tag, text):
+    if tag.name in _TITLE_TAGS:
+        return True
+    p = _parts(tag.get('href'))
+    if not p:
+        return False
+    if p.hostname == 'scholar.google.com' and p.path == '/scholar_url':
+        return True
+    # Typical two-word action labels such as "Read article" stay untouched.
+    return len(text.split()) >= 3 and any(_article_source_hint(tag.get('href')))
+
+
+def _translation_span(soup, text, *, title=False):
+    span = soup.new_tag('span')
+    span[MARK_ATTR] = 'copiedNode' if title else 'inplace'
+    span['class'] = [NOTRANSLATE_CLASS]
+    span['style'] = 'color:#16a34a;font:inherit;line-height:inherit;'
+    if title:
+        span[_TITLE_MARK] = 'title'
+        span['style'] += 'display:block;margin-top:2px;'
+        span['lang'] = 'zh-CN'
+        span['translate'] = 'no'
+    span.string = text
+    return span
+
+
 def translate_html_inplace(html: str, translate_batch):
-    """
-    Translate visible text nodes "in-place" by keeping the original text
-    and appending the translation right after it within the same location.
-    - The translation is wrapped in an inline span with a vivid color, while
-      inheriting other typography to avoid layout shifts.
-    - Skips script/style/noscript/textarea/svg/form/button and <code>/<pre>
-    - Splits each text node by newlines (keeps delimiters) and translates
-      only parts that look like English
-    - Between original and translation, insert exactly one space
-    - Preserves surrounding whitespace and newlines exactly
-    """
+    """Translate complete headings/paper titles separately; keep body in-place."""
     soup = BeautifulSoup(_safe_inline(html), 'html5lib')
-
-    # Build translation requests by scanning text nodes
-    requests = []  # list[str]
-    slots = []     # list of (text_node, token_index, leading, core, trailing)
-
-    SKIP_PARENTS = set(['script','style','svg','form','button','noscript','textarea','code','pre'])
-
+    requests = []
+    slots = []
     for node in soup.descendants:
-        if not isinstance(node, NavigableString):
-            continue
-        raw = str(node)
-        if not raw or not raw.strip():
-            continue
-        # skip certain parents
-        par = getattr(node, 'parent', None)
-        pname = (getattr(par, 'name', None) or '').lower()
-        if pname in SKIP_PARENTS:
-            continue
-        # avoid re-processing cloned/injected areas (not used in-place, but safe)
-        try:
-            if par and (par.get(MARK_ATTR) == 'copiedNode' or par.find_parent(attrs={MARK_ATTR:'copiedNode'})):
+        if isinstance(node, Tag) and (node.name in _TITLE_TAGS or node.name == 'a'):
+            if _inplace_blocked(node) or node.find_parent(_TITLE_TAGS | {'a'}):
                 continue
-        except Exception:
-            pass
-
-        # tokenize by newline while keeping delimiters
-        tokens = []
-        i = 0
-        import re as _re
-        for part in _re.split(r'(\r?\n)', raw):
-            tokens.append(part)
-        # collect translatable parts (even indexes that are not newline tokens)
-        for idx, tok in enumerate(tokens):
-            if idx % 2 == 1 and tok in ('\n','\r\n'):
+            title = _title_text(node)
+            if (_is_title_unit(node, title) and _ENG_RE.search(title)
+                    and not title.lower().startswith(('https://', 'http://', 'www.'))
+                    and not _adjacent_mark(node, 'copiedNode', unit='title')):
+                requests.append(title)
+                slots.append((node, None, '', ''))
+        elif type(node) is NavigableString:
+            if skip_inplace_text(node.parent) or _adjacent_mark(node, 'inplace'):
                 continue
-            if tok in ('\n','\r\n'):
-                continue
-            if not tok or not tok.strip():
-                continue
-            # strip but remember leading/trailing spaces
-            m = _re.match(r'^(\s*)(.*?)(\s*)$', tok, _re.S)
-            lead = m.group(1)
-            core = m.group(2)
-            tail = m.group(3)
-            if not _is_probably_english_text(core):
-                continue
-            requests.append(core)
-            slots.append((node, idx, lead, core, tail))
-
-    if not requests:
-        return str(soup)
-
-    # Translate in chunks
-    results = []
-    CHUNK = 60
-    for i in range(0, len(requests), CHUNK):
-        part = translate_batch(requests[i:i+CHUNK])
-        if not part:
-            part = [''] * len(requests[i:i+CHUNK])
-        results.extend(part)
-
-    # Apply back to nodes
-    # Build a mapping from text node to its token list to reconstruct once
-    from collections import defaultdict
-    import re as _re2
-    # Group slots per node
-    per_node = defaultdict(list)
-    rpos = 0
-    for (node, token_index, lead, core, tail) in slots:
-        tr = results[rpos] if rpos < len(results) else ''
-        rpos += 1
-        per_node[node].append({'i': token_index, 'lead': lead, 'core': core, 'tail': tail, 'tr': tr or ''})
-
-    # Apply to each node by reconstructing as a sequence of NavigableString and inline spans
-    for node, slot_list in per_node.items():
-        try:
-            tokens = _re2.split(r'(\r?\n)', str(node))
-            map_idx = {s['i']: s for s in slot_list}
-            pieces = []
-            for idx, tok in enumerate(tokens):
-                if tok in ('\n','\r\n'):
-                    pieces.append(NavigableString(tok))
+            for idx, tok in enumerate(re.split(r'(\r?\n)', str(node))):
+                core = tok.strip()
+                if not _is_probably_english_text(core):
                     continue
-                slot = map_idx.get(idx)
-                if not slot:
-                    pieces.append(NavigableString(tok))
-                else:
-                    # original + single space + colored translation + trailing
-                    before = f"{slot['lead']}{slot['core']} "
-                    pieces.append(NavigableString(before))
-                    span = soup.new_tag('span')
-                    span[MARK_ATTR] = 'inplace'
-                    cls = set(span.get('class', []) or [])
-                    cls.add(NOTRANSLATE_CLASS)
-                    span['class'] = list(cls)
-                    # vivid color, keep other typography unchanged
-                    span['style'] = 'color:#16a34a;font:inherit;line-height:inherit;'
-                    span.string = slot['tr']
-                    pieces.append(span)
-                    if slot['tail']:
-                        pieces.append(NavigableString(slot['tail']))
+                lead, tail = tok[:len(tok)-len(tok.lstrip())], tok[len(tok.rstrip()):]
+                requests.append(core)
+                slots.append((node, idx, lead, tail))
 
-            # replace original text node with new fragments
-            for p in pieces:
-                node.insert_before(p)
-            node.extract()
-        except Exception:
-            continue
+    per_node = {}
+    for start in range(0, len(requests), 60):
+        batch = requests[start:start+60]
+        results = list(translate_batch(batch) or [])
+        results = (results + [''] * len(batch))[:len(batch)]
+        for src, tr, (node, idx, lead, tail) in zip(batch, results, slots[start:start+len(batch)]):
+            tr = tr.strip() if isinstance(tr, str) else ''
+            if not tr or tr == src:
+                continue
+            if idx is None:
+                if _CJK.search(tr):
+                    node.insert_after(_translation_span(soup, tr, title=True))
+            else:
+                _, pieces = per_node.setdefault(id(node), (node, {}))
+                pieces[idx] = (lead, src, tail, tr)
 
+    for node, pieces in per_node.values():
+        for idx, tok in enumerate(re.split(r'(\r?\n)', str(node))):
+            piece = pieces.get(idx)
+            if not piece:
+                if tok:
+                    node.insert_before(NavigableString(tok))
+                continue
+            lead, src, tail, tr = piece
+            node.insert_before(NavigableString(f'{lead}{src} '))
+            node.insert_before(_translation_span(soup, tr))
+            if tail:
+                node.insert_before(NavigableString(tail))
+        node.extract()
     return str(soup)

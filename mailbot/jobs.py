@@ -1,6 +1,8 @@
 from __future__ import annotations
 from pathlib import Path
 from typing import Iterable
+from html import escape
+from time import monotonic
 from openai import OpenAI
 from bs4 import BeautifulSoup, NavigableString
 import logging
@@ -12,6 +14,8 @@ from premailer import transform as inline_css
 import re
 import urllib.error
 import urllib.request
+
+from .paper_links import (LinkCache, Paper, Resolver, ResponsesLookup, render_link_html, scholar_link)
 
 logger = logging.getLogger("mailbot")
 
@@ -40,13 +44,15 @@ def _save_summary_payload(entries: list[dict], path: Path | None = None, meta: d
         logger.info(f"保存机器总结 payload 文件失败: {e}")
 
 
-def _article_card_html(a: dict) -> str:
-    tzh = (a.get('title_zh') or '').strip()
-    ten = (a.get('title_en') or '').strip()
-    authors = (a.get('authors') or '').strip()
-    journal = (a.get('journal') or '').strip()
-    bullets = [b for b in (a.get('bullets') or []) if (b or '').strip()]
-    rel = (a.get('relevance') or '').strip()
+def _article_card_html(a: dict, link=None) -> str:
+    tzh = escape(str(a.get('title_zh') or '').strip())
+    ten = escape(str(a.get('title_en') or '').strip())
+    authors = escape(str(a.get('authors') or '').strip())
+    journal = escape(str(a.get('journal') or '').strip())
+    bullets = [escape(str(b)) for b in (a.get('bullets') or []) if str(b or '').strip()]
+    rel = escape(str(a.get('relevance') or '').strip())
+    link_anchor = render_link_html(link)
+    link_html = f'<div style="margin-bottom:6px;font-size:12px;">{link_anchor}</div>' if link_anchor else ''
     journal_html = (
         f"<div style=\"font-size:12px;color:#4b5563;margin-bottom:4px;\">期刊/来源：{journal}</div>"
         if journal else ""
@@ -60,6 +66,7 @@ def _article_card_html(a: dict) -> str:
   <div style=\"font-size:12px;color:#374151;margin-bottom:4px;\">English Title: {ten}</div>
   {journal_html}
   <div style=\"font-size:12px;color:#6b7280;margin-bottom:6px;\">Authors: {authors}</div>
+  {link_html}
   <div>
     <div style=\"font-weight:600;color:#111827;margin-bottom:4px;\">要点</div>
     <ul style=\"margin:0;padding-left:18px;\">{lis}</ul>
@@ -154,6 +161,7 @@ from .immersion import (
     inject_bilingual_html,
     inject_bilingual_html_conservative,
     inject_bilingual_html_linewise,
+    skip_inplace_text,
     translate_html_inplace,
 )
 
@@ -742,6 +750,10 @@ def _get_llm_task_config(
         "api_base": api_base,
         "api_key": api_key,
         "model": model,
+        "use_responses_api": bool(tcfg.get("use_responses_api", False)),
+        "max_output_tokens": tcfg.get("max_output_tokens"),
+        # temperature 为 null 时不发送该参数（GPT-6 系列只接受默认值 1）
+        "temperature": tcfg.get("temperature", 0.0),
         "timeout_seconds": timeout_seconds,
         "headers": merged_headers,
         "auth_header": auth_header,
@@ -955,6 +967,9 @@ def preflight_check_llm(cfg: dict) -> bool:
         enable_thinking = bool(task.get("enable_thinking", False))
         thinking_budget = int(task.get("thinking_budget", 0))
         reasoning_effort = task.get("reasoning_effort")
+        use_responses_api = bool(task.get("use_responses_api", False))
+        max_output_tokens = task.get("max_output_tokens")
+        temperature = task.get("temperature", 0.0)
         headers = task.get("headers") if isinstance(task.get("headers"), dict) else None
         auth_header = bool(task.get("auth_header", True))
 
@@ -1006,6 +1021,9 @@ def preflight_check_llm(cfg: dict) -> bool:
             thinking_budget,
             reasoning_effort,
             auth_header,
+            use_responses_api,
+            temperature,
+            max_output_tokens,
             tuple(sorted((headers or {}).items())),
         )
         if combo_key in checked_combos:
@@ -1033,15 +1051,28 @@ def preflight_check_llm(cfg: dict) -> bool:
                 reasoning_effort,
             )
 
+            probe_text = "请计算 2+3 等于几？只回答数字。"
             # 发送测试请求，使用与任务相同的参数（不限制 max_tokens，与正常任务一致）
-            r = cli.chat.completions.create(
-                model=model,
-                temperature=0.0,
-                messages=[{"role": "user", "content": "请计算 2+3 等于几？只回答数字。"}],
-                timeout=30.0,
-                extra_body=extra or None,
-            )
-            response_text = (r.choices[0].message.content or "").strip()
+            if use_responses_api:
+                probe_req: dict = {"model": model, "input": probe_text, "store": False, "timeout": 30.0}
+                if reasoning_effort:
+                    probe_req["reasoning"] = {"effort": reasoning_effort}
+                if max_output_tokens:
+                    probe_req["max_output_tokens"] = int(max_output_tokens)
+                r = cli.responses.create(**probe_req)
+                response_text = (getattr(r, "output_text", None) or "").strip()
+            else:
+                probe_req = {
+                    "model": model,
+                    "messages": [{"role": "user", "content": probe_text}],
+                    "timeout": 30.0,
+                    "extra_body": extra or None,
+                }
+                # 任务配置 temperature 为 null 时不发送该参数（GPT-6 系列只接受默认值 1）
+                if temperature is not None:
+                    probe_req["temperature"] = temperature
+                r = cli.chat.completions.create(**probe_req)
+                response_text = (r.choices[0].message.content or "").strip()
             if not response_text:
                 raise ValueError("模型返回空响应")
             logger.info(f"LLM 预检: 任务 '{task_name}' 成功 (响应: {response_text[:50]})")
@@ -1056,6 +1087,94 @@ def preflight_check_llm(cfg: dict) -> bool:
     return True
 
 
+def _capture_responses_usage(meta: dict, response) -> None:
+    # Responses API 的 usage 字段名与 Chat Completions 不同，对齐后复用 _capture_usage_meta
+    u = _dump_obj(getattr(response, "usage", None))
+    if not u:
+        return
+    _capture_usage_meta(meta, {
+        "prompt_tokens": u.get("input_tokens"),
+        "completion_tokens": u.get("output_tokens"),
+        "total_tokens": u.get("total_tokens"),
+        "prompt_tokens_details": u.get("input_tokens_details") or {},
+        "completion_tokens_details": u.get("output_tokens_details") or {},
+    })
+    cid = getattr(response, "id", None)
+    if cid:
+        meta["completion_id"] = cid
+
+
+def _openai_responses_summarize(
+    cli: OpenAI,
+    model: str,
+    prompt: str,
+    text: str,
+    timeout: float | int = 15.0,
+    expect_json: bool = False,
+    stream: bool = False,
+    reasoning_effort: str | None = None,
+    max_output_tokens: int | None = None,
+) -> tuple[str, str, dict]:
+    """Summarize helper for the OpenAI Responses API.
+
+    - Sends `reasoning_effort` as `reasoning.effort`; the `max` level is only offered
+      here (Chat Completions rejects it, topping out at `xhigh`).
+    - `max_output_tokens` caps visible output plus reasoning tokens.
+    - Never sends `temperature`: GPT-6 models only accept the default value 1.
+    - Reasoning content is not returned, so `thinking` is always empty.
+    """
+    req: dict = {
+        "model": model,
+        # 与 Chat Completions 路径一致：system + user 两条消息。JSON 模式要求 input 消息里出现
+        # "json"，放进 instructions 不算数。
+        "input": [
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": text},
+        ],
+        # store 默认为 true（服务端至少保留 30 天），这里与 Chat Completions 的默认行为保持一致
+        "store": False,
+        "timeout": timeout,
+    }
+    if reasoning_effort:
+        req["reasoning"] = {"effort": reasoning_effort}
+    if max_output_tokens:
+        req["max_output_tokens"] = int(max_output_tokens)
+    if expect_json:
+        req["text"] = {"format": {"type": "json_object"}}
+    if stream:
+        req["stream"] = True
+    meta: dict = {}
+    try:
+        if stream:
+            logger.info(f"LLM 总结启用流式调用: model={model}, api=responses")
+            content_parts: list[str] = []
+            event_count = 0
+            final = None
+            for event in cli.responses.create(**req):
+                event_count += 1
+                etype = getattr(event, "type", None)
+                if etype == "response.output_text.delta":
+                    content_parts.append(str(getattr(event, "delta", None) or ""))
+                elif etype in ("response.completed", "response.incomplete", "response.failed"):
+                    final = getattr(event, "response", None)
+            content = "".join(content_parts)
+            meta["stream"] = True
+            meta["stream_chunks"] = event_count
+            logger.info(f"LLM 流式总结完成: events={event_count}, content_chars={len(content)}")
+        else:
+            final = cli.responses.create(**req)
+            content = (getattr(final, "output_text", None) or "")
+        # 非 completed（输出被 max_output_tokens 截断、生成失败等）按失败处理，交给上层重试或兜底
+        status = getattr(final, "status", None)
+        if final is None or status != "completed":
+            raise RuntimeError(f"Responses status={status}")
+        _capture_responses_usage(meta, final)
+        return content, "", meta
+    except Exception as e:
+        logger.info(f"LLM 总结调用出错或超时: {e}")
+        return "(summary timeout or error)", "", meta
+
+
 def deepseek_summarize(
     cli: OpenAI,
     model: str,
@@ -1068,6 +1187,8 @@ def deepseek_summarize(
     provider: str = "",
     stream: bool = False,
     reasoning_effort: str | None = None,
+    max_output_tokens: int | None = None,
+    use_responses_api: bool = False,
 ) -> tuple[str, str, dict]:
     """Generic summarize helper for OpenAI-compatible backends (DeepSeek / Gemini).
 
@@ -1078,7 +1199,21 @@ def deepseek_summarize(
     - For DeepSeek-like models, passes `enable_thinking` / `thinking_budget` directly.
     - For Zhipu GLM, maps to `thinking: {"type": "enabled|disabled"}`.
     - For Gemini 2.5 models on x666, maps `thinking_budget` to `generationConfig.thinkingConfig.thinkingBudget`.
+    - With `use_responses_api`, delegates to the OpenAI Responses API (`reasoning.effort` supports `max`).
     """
+    if use_responses_api:
+        return _openai_responses_summarize(
+            cli,
+            model,
+            prompt,
+            text,
+            timeout=timeout,
+            expect_json=expect_json,
+            stream=stream,
+            reasoning_effort=reasoning_effort,
+            max_output_tokens=max_output_tokens,
+        )
+
     extra = _build_reasoning_extra(
         provider,
         model,
@@ -1184,9 +1319,52 @@ def deepseek_summarize(
         return "(summary timeout or error)", "", meta
 
 
+def _summary_paper_link_renderer(cfg, *, use_mock):
+    """Keep link discovery opt-in and bounded across the existing summary cycle."""
+    options = cfg.get('paper_links') or {}
+    if use_mock or not isinstance(options, dict) or not options.get('enabled', False):
+        return lambda articles, source_html: ''.join(_article_card_html(a) for a in articles)
+
+    web = None
+    if options.get('web_search', True):
+        try:
+            task = _get_llm_task_config(
+                cfg, 'paper_links', default_provider='openai', default_model='gpt-6-luna',
+                global_timeout_key=None, default_timeout=15.0, default_enable_thinking=False,
+                default_thinking_budget=0, default_expect_json=True, default_prompt_file=None,
+            )
+            web = ResponsesLookup(_build_openai_for_task(task), task['model'])
+        except Exception as exc:
+            logger.info('论文链接：联网客户端不可用，将使用文献元数据: %s', type(exc).__name__)
+    _ensure_data_dir()
+    resolver = Resolver(web_search=web, cache=LinkCache(_DATA_DIR / 'paper_links.sqlite3'))
+    try:
+        remaining = min(120., max(0., float(options.get('summary_budget_seconds', 40))))
+        per_group = min(30., max(0., float(options.get('per_group_seconds', 18))))
+    except (TypeError, ValueError):
+        remaining, per_group = 40., 18.
+
+    def render(articles, source_html):
+        nonlocal remaining
+        started = monotonic()
+        try:
+            links = resolver.resolve(articles, source_html=source_html, seconds=min(remaining, per_group))
+        except Exception as exc:
+            logger.info('论文链接补全失败，摘要仍正常生成: %s', type(exc).__name__)
+            links = [scholar_link(Paper.from_card(a)) for a in articles]
+        finally:
+            remaining = max(0., remaining - (monotonic() - started))
+        if articles:
+            kinds = {k: sum(x is not None and x.kind == k for x in links) for k in ('publisher', 'open_access', 'researchgate', 'search')}
+            logger.info('Paper links: cards=%d kinds=%s', len(articles), kinds)
+        return ''.join(_article_card_html(a, link) for a, link in zip(articles, links))
+
+    return render
+
+
 def summarize_job(cfg: dict):
     imap = cfg['imap']; pref = cfg.get('prefix', {'translate':'[机器翻译]','summarize':'[机器总结]'})
-    excluded = [pref.get('translate','[机器翻译]'), pref.get('summarize','[机器总结]')]
+    excluded = [pref.get('translate','[机器翻译]'), pref.get('summarize','[机器总结]'), '[机器重整]']
     sum_cfg = cfg.get('summarize', {})
     save_summary_json = bool(sum_cfg.get('save_summary_json', True))
 
@@ -1211,6 +1389,7 @@ def summarize_job(cfg: dict):
     thinking_budget = int(task["thinking_budget"])
     reasoning_effort = task.get("reasoning_effort")
     summarize_timeout = float(task["timeout_seconds"] or 15.0)
+    render_final_cards = _summary_paper_link_renderer(cfg, use_mock=use_mock)
 
     # 兜底总结任务配置：当主模型超时或出错时使用
     fallback_task = _get_llm_task_config(
@@ -1251,6 +1430,8 @@ def summarize_job(cfg: dict):
             f"机器总结 LLM 配置: 提供商={provider_kind}, 模型={model}, "
             f"思考模式={thinking_mode}, 思考 token 上限={thinking_budget_desc}, "
             f"reasoning_effort={reasoning_effort or '(none)'}, "
+            f"api={'responses' if task['use_responses_api'] else 'chat'}, "
+            f"输出 token 上限={task['max_output_tokens'] or '(none)'}, "
             f"兜底模型={fallback_model or '(none)'}"
         )
 
@@ -1402,6 +1583,8 @@ def summarize_job(cfg: dict):
                                 provider=provider_kind,
                                 stream=bool(task.get("stream", False)),
                                 reasoning_effort=reasoning_effort,
+                                max_output_tokens=task["max_output_tokens"],
+                                use_responses_api=task["use_responses_api"],
                             )
                             if "(summary timeout or error)" not in summary:
                                 break
@@ -1550,14 +1733,14 @@ def summarize_job(cfg: dict):
                         if key and key not in seen:
                             seen.add(key); uniq.append(a)
                     # cap to 12 for readability
-                    cards_html = ''.join([_article_card_html(a) for a in uniq[:12]])
+                    cards_html = render_final_cards(uniq[:12], html)
                     pairs.append((uid, msg, cards_html))
                 else:
                     _txt = ('\n\n'.join(answers_texts)).strip()
                     parsed_text_articles = _parse_articles_from_text_summary(_txt)
                     if parsed_text_articles:
                         logger.info(f"文本总结解析为结构化卡片成功: {sub} (uid={uid}), cards={len(parsed_text_articles)}")
-                        cards_html = ''.join([_article_card_html(a) for a in parsed_text_articles[:12]])
+                        cards_html = render_final_cards(parsed_text_articles[:12], html)
                         pairs.append((uid, msg, cards_html))
                     else:
                         if not _txt:
@@ -1631,7 +1814,7 @@ def _fix_repeated_inplace_spans(html: str) -> str:
     mapping: dict[str, str] = {}
     for span in soup.find_all('span', attrs={'data-translationmark': 'inplace'}):
         parent = span.parent
-        if parent is None:
+        if parent is None or skip_inplace_text(parent):
             continue
         prev = span.previous_sibling
         # 向前跳过纯空白
@@ -1651,7 +1834,7 @@ def _fix_repeated_inplace_spans(html: str) -> str:
 
     # 第二遍：对所有文本节点，如果完全等于某个英文 key 且后面没有 inplace span，则补上
     for node in list(soup.descendants):
-        if not isinstance(node, NavigableString):
+        if type(node) is not NavigableString or skip_inplace_text(node.parent):
             continue
         eng = str(node).strip()
         if not eng:
@@ -1705,7 +1888,7 @@ def qwen_translate_batch(cli: OpenAI, model: str, segments: list[str], timeout: 
     return [s.strip() for s in out][:len(segments)]
 
 
-def qwen_translate_single(cli: OpenAI, model: str, text: str, timeout: float | int = 300.0) -> str:
+def qwen_translate_single(cli: OpenAI, model: str, text: str, timeout: float | int = 300.0, temperature: float | None = 0.0) -> str:
     """Translate one segment robustly with the specified system/user prompts.
     Uses a long timeout and is intended to be called sequentially to ensure alignment.
     """
@@ -1721,12 +1904,15 @@ def qwen_translate_single(cli: OpenAI, model: str, text: str, timeout: float | i
         "Translate the above text enclosed with <translate_input> into simple Chinese without <translate_input>."
     )
     try:
-        r = cli.chat.completions.create(
-            model=model,
-            temperature=0.0,
-            messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
-            timeout=timeout,
-        )
+        req: dict = {
+            "model": model,
+            "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+            "timeout": timeout,
+        }
+        # temperature 为 None 时不发送该参数（GPT-6 系列只接受默认值 1）
+        if temperature is not None:
+            req["temperature"] = temperature
+        r = cli.chat.completions.create(**req)
         return (r.choices[0].message.content or '').strip()
     except Exception as e:
         logger.info(f"LLM 单段翻译出错或超时: {e}")
@@ -1863,7 +2049,7 @@ def scan_translate_targets(c, cfg: dict, excluded_prefixes: Iterable[str]):
 
 def translate_job(cfg: dict):
     imap = cfg['imap']; pref = cfg.get('prefix', {'translate':'[机器翻译]','summarize':'[机器总结]'})
-    excluded = [pref.get('translate','[机器翻译]'), pref.get('summarize','[机器总结]')]
+    excluded = [pref.get('translate','[机器翻译]'), pref.get('summarize','[机器总结]'), '[机器重整]']
 
     # 机器翻译主任务：独立的 LLM 任务配置
     main_task = _get_llm_task_config(
@@ -2003,7 +2189,9 @@ def translate_job(cfg: dict):
                 est_tokens = 128
             tok_bucket.acquire(float(est_tokens))
             req_bucket.acquire(1.0)
-            out = qwen_translate_single(cli, trans_model, seg, timeout=translate_timeout)
+            out = qwen_translate_single(
+                cli, trans_model, seg, timeout=translate_timeout, temperature=main_task["temperature"]
+            )
             return idx, out
 
         def _base_translator(batch: list[str]) -> list[str]:

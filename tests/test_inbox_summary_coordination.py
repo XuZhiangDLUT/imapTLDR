@@ -296,6 +296,25 @@ class InboxSummaryCoordinationTests(unittest.TestCase):
                 box.append(box, 'INBOX', reply)
                 self.assertEqual(jobs.has_linked_reply(box, 'INBOX', target, prefix), expected)
 
+    def test_summary_article_link_is_set_before_delivery_when_enabled(self):
+        from mailbot.paper_links import Link
+        title = 'Topology optimization for robust lattice structures'
+        article = {'title_en': title, 'title_zh': 'Lattice', 'authors': 'H Fang',
+                   'journal': 'Test journal', 'score': 0.9, 'bullets': ['Point.']}
+        result = json.dumps({'articles': [article]})
+        self.model.return_value = (result, '', {})
+        self.cfg['paper_links'] = {'enabled': True, 'web_search': False}
+        publisher = Link('https://link.aps.org/doi/10.1103/physrevlett.103.205503', 'publisher', 'crossref_title')
+        with patch.object(jobs, 'Resolver') as factory:
+            factory.return_value.resolve.return_value = [publisher]
+            jobs.summarize_job(self.cfg)
+            cards = factory.return_value.resolve.call_args.args[0]
+            self.assertEqual([card['title_en'] for card in cards], [title])
+        self.assertEqual(len(self.box.outputs), 1)
+        html, _ = jobs.pick_html_or_text(self.box.messages[self.box.outputs[0]])
+        self.assertIn(publisher.url, html)
+        self.assertNotIn(self.uid, self.box.seen)
+
     def test_translation_only_mail_retains_existing_cleanup(self):
         self.box.messages[self.uid].replace_header('Subject', 'Only translate this alert')
         jobs.translate_job(self.cfg)
