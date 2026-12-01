@@ -303,6 +303,22 @@ class CardTest(unittest.TestCase):
         both=w.merge_cards([same,p.cards[0]])
         self.assertEqual(len(both),1);self.assertEqual(both[0].source_ids,{'S1','S2'});self.assertEqual(both[0].bullets,old.bullets)
 
+    def test_existing_weekly_link_can_gain_venue_and_survives_carry_forward(self):
+        from dataclasses import replace
+        from unittest.mock import Mock
+        card=make_card(); card.journal='emails...'
+        card.link=Link('https://link.aps.org/doi/10.1103/abc-xyz','publisher','checked','10.1103/abc-xyz')
+        r=Mock(); r.resolve.return_value=[replace(card.link,venue='Physical Review Letters')]
+        w.attach_links([card],r,5)
+        self.assertEqual(r.resolve.call_args.args[0][0]['_verified_link'].url,card.link.url)
+        html=w.mail_html([card],'INBOX',1,1,1,'2026-W49')
+        self.assertIn('Physical Review Letters',html)
+        self.assertNotIn('emails...',html)
+        reread=w.parse_source(html,None,'weekly','S2').cards[0]
+        self.assertEqual((reread.link.url,reread.link.venue,reread.journal),
+                         (card.link.url,'Physical Review Letters','Physical Review Letters'))
+        r.reset_mock();w.attach_links([reread],r,5);r.resolve.assert_not_called()
+
     def test_volume_subject_serializes_counter_as_rfc2047_without_ascii_gaps(self):
         from email import policy
         from email.header import decode_header

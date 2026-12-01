@@ -214,3 +214,9 @@ configure `llm.tasks.reorg` with a Responses-capable model (the deployed choice 
 - `paper_links.enabled` turns on link enrichment for both timed and one-shot
   summaries. Weekly reorganization uses the same resolver/cache and shows a
   Google Scholar search link when a paper page cannot be independently verified.
+
+### 总结与重整的邮件阅读版式
+
+机器总结（含手动总结）与每周机器重整共用 `mailbot/digest_layout.py`。总结保留来源分组和无匹配说明，使用青绿色；重整保留每卷和跨卷编号，使用靛蓝色。两者共享 18 px 中文题名、16 px 英文题名、论文链接、研究要点和相关性说明的顺序。邮件内联样式不需要下载外部字体、脚本或图片，窄屏可自然换行。
+
+新版汇总邮件标有 `X-IMAPTLDR-Digest-Layout: reader-4`，与重整的投递身份和恢复头分离。`style_digest()` 可以只调整旧版邮件的版式，不重新请求模型或重算论文链接。

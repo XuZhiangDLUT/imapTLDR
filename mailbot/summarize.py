@@ -11,13 +11,14 @@ from .imap_client import (
 import logging
 from datetime import datetime
 from pathlib import Path
-from premailer import transform as inline_css
+from . import digest_layout as layout
 from .jobs import (
     _save_summary_payload,
     deepseek_summarize,
     _get_llm_task_config,
     _build_openai_for_task,
     _summary_paper_link_renderer,
+    _render_summary_html,
 )
 from .utils import rough_token_count
 
@@ -269,9 +270,9 @@ def summarize_once(cfg: dict, folder: str | None = None, batch: int = 5):
                     # 当没有任何相关文章时，优先展示模型给出的原因说明
                     reason = (parsed.get("no_match_reason") or "").strip() if isinstance(parsed, dict) else ""
                     if reason:
-                        rendered = f"<div style=\"color:#888;\">{reason}</div>"
+                        rendered = reason
                     else:
-                        rendered = "<div style=\"color:#888;\">本次 Alert 中的论文与当前研究方向相关性较低，未推荐具体文章。</div>"
+                        rendered = "本次 Alert 中的论文与当前研究方向相关性较低，未推荐具体文章。"
                 items.append((msg, rendered))
             else:
                 items.append((msg, summ))
@@ -284,51 +285,7 @@ def summarize_once(cfg: dict, folder: str | None = None, batch: int = 5):
             _maybe_save(submitted_entries)
             return None
 
-        def _bullets(text: str) -> str:
-            lines = [l.strip() for l in (text or '').splitlines()]
-            lis = []
-            for l in lines:
-                if not l:
-                    continue
-                if l.startswith(('- ', '• ', '* ')):
-                    l = l[2:].strip()
-                lis.append(f"<li>{l}</li>")
-            return "<ul style=\"margin:0; padding-left:18px;\">" + "".join(lis) + "</ul>"
-
-        now = datetime.now().strftime('%Y-%m-%d %H:%M')
-        def _looks_like_html(s: str) -> bool:
-            if not s:
-                return False
-            s = s.strip()
-            return s.startswith('<') and ('</' in s or '/>' in s)
-
-        cards = []
-        for m, summ in items:
-            subj = str(m.get('Subject','') or '')
-            body = (summ if _looks_like_html(summ) else _bullets(summ)) if summ else "<div style=\"color:#888;\">(empty)</div>"
-            cards.append(
-                f"""
-                <li style=\"margin-bottom:14px;\">
-                  <div style=\"font-weight:600; margin-bottom:6px;\">{subj}</div>
-                  {body}
-                </li>
-                """
-            )
-        body_html = f"""
-        <html>
-          <body>
-            <div style=\"max-width:760px;margin:0 auto;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#1f2937;\">
-              <div style=\"background:#f3f4f6;border:1px solid #e5e7eb;border-radius:8px;padding:12px 16px;margin:12px 0;\">
-                <div style=\"font-size:16px;font-weight:600;\">机器总结 · {folder}</div>
-                <div style=\"font-size:12px;color:#6b7280;\">生成时间：{now}</div>
-              </div>
-              <ol style=\"margin:0;padding-left:20px;\">{''.join(cards)}</ol>
-              <div style=\"margin-top:12px;font-size:12px;color:#9ca3af;\">自动生成 · 如有误请忽略</div>
-            </div>
-          </body>
-        </html>
-        """
-        body_html = inline_css(body_html)
+        body_html = _render_summary_html(items,folder)
         out = build_email(
             subject=f"[机器总结] {len(items)} 封邮件汇总",
             from_addr=imap["email"],
@@ -336,6 +293,7 @@ def summarize_once(cfg: dict, folder: str | None = None, batch: int = 5):
             html=body_html,
             text=None,
         )
+        out[layout.HEADER] = layout.VERSION
         append_unseen(client, folder, out)
         logger.info(f"Appended summary (once): [机器总结] {len(items)} 封邮件汇总")
         for uid in uids:

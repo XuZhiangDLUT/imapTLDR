@@ -28,6 +28,11 @@ _YEAR = re.compile(r'(?<!\d)(?:19|20)\d{2}(?!\d)')
 _ARXIV = re.compile(r'arxiv\s*[:.]?\s*(\d{4}\.\d{4,5})(?:v\d+)?', re.I)
 _CONTACT = re.compile(r'https?://\S+|[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}', re.I)
 _CONTROL = re.compile(r'[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e]')
+_VENUE_MISSING = re.compile(
+    r'\.{2,}|…|截断|不完整|不详|未知|未[核确提指]|尚未|待核验|(?:来|原)文未|'
+    r'\b(?:truncated|not specified|not provided|unknown|not available|unverified|not stated|n/a)\b', re.I)
+_VENUE_ABBREV = re.compile(r'\b(?:J|Proc|Trans|Rev|Lett|Int|Ann|Adv|Appl|Phys|Mech|Sci|Eng|Comput)\.(?=\s|$)', re.I)
+_VENUE_ALIAS = {'jmps', 'prl', 'pra', 'prb', 'prc', 'prd', 'pre', 'prx', 'afm', 'ijms', 'ijss', 'cmame', 'eml', 'jsv'}
 _LABELS = {'publisher': '出版商论文页', 'open_access': '开放获取／预印本',
            'researchgate': 'ResearchGate 论文页', 'search': '检索论文 · Google Scholar'}
 
@@ -53,6 +58,28 @@ def _tokens(text):
 
 def _journal(text):
     return _norm(_YEAR.sub('', text))
+
+
+def journal_needs_lookup(value):
+    if not isinstance(value, str) or not value.strip():
+        return True
+    text = ' '.join(value.split())
+    core = _YEAR.sub('', text).strip(' .:;,()[]-–—')
+    return (not core or core.lower() in {'n/a', 'na', 'none', 'unavailable', '未核验', '期刊', '来源', 'google scholar'} | _VENUE_ALIAS
+            or bool(_VENUE_MISSING.search(text) or _VENUE_ABBREV.search(text)))
+
+
+def verified_venue(value):
+    text = _text(value, 180)
+    return '' if journal_needs_lookup(text) else text
+
+
+def display_journal(original, link=None):
+    venue = verified_venue(link.venue) if isinstance(link, Link) and _stored_link(link) and link.kind != 'search' else ''
+    if venue:
+        return venue
+    text = original.strip() if isinstance(original, str) else ''
+    return '未核验' if journal_needs_lookup(text) and (text or isinstance(link, Link)) else text
 
 
 def normalize_doi(value):
@@ -101,6 +128,7 @@ class Link:
     method: str
     doi: str = ''
     matched_title: str = ''
+    venue: str = ''
 
     @property
     def label(self):
@@ -277,15 +305,16 @@ def _work_link(work, method):
     if not doi:
         return None
     if a := _arxiv_id(doi):
-        return Link('https://arxiv.org/abs/' + a, 'open_access', method, doi, title)
+        return Link('https://arxiv.org/abs/' + a, 'open_access', method, doi, title, 'arXiv（预印本）')
     resource = work.get('resource') or {}
     primary = resource.get('primary', {}) if isinstance(resource, dict) else {}
     url, kind = _canonical_page(primary.get('URL') if isinstance(primary, dict) else None)
     if work.get('type') == 'posted-content' or doi.startswith(('10.2139/ssrn.', '10.1101/', '10.21203/', '10.20944/preprints')):
         return Link(url, 'open_access', method, doi, title) if kind == 'open_access' else None
+    venue = verified_venue(_first(work.get('container-title')))
     if kind == 'publisher':
-        return Link(url, kind, method, doi, title)
-    return Link('https://doi.org/' + quote(doi, safe='/()'), 'publisher', method, doi, title)
+        return Link(url, kind, method, doi, title, venue)
+    return Link('https://doi.org/' + quote(doi, safe='/()'), 'publisher', method, doi, title, venue)
 
 
 def _choose(paper, matches, method):
@@ -358,13 +387,17 @@ class Bibliography:
             return None
         if m.authors and _tokens(paper.authors) and not _tokens(paper.authors) & _tokens(' '.join(m.authors)):
             return None
-        return Link(url, kind, method, normalize_doi(m.doi), title)
+        if kind == 'publisher' or urlsplit(url).hostname == 'pmc.ncbi.nlm.nih.gov':
+            venue = verified_venue(m.journal)
+        else:
+            venue = 'arXiv（预印本）' if _arxiv_from_url(url) else ''
+        return Link(url, kind, method, normalize_doi(m.doi), title, venue)
 
 
 class _Metadata(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.title, self.doi, self.authors = '', '', []
+        self.title, self.doi, self.journal, self.authors = '', '', '', []
 
     def handle_starttag(self, tag, attrs):
         if tag != 'meta':
@@ -376,6 +409,8 @@ class _Metadata(HTMLParser):
                 self.title = value
         elif name == 'citation_doi':
             self.doi = value
+        elif name == 'citation_journal_title' or name == 'citation_conference_title' and not self.journal:
+            self.journal = value
         elif name in ('citation_author', 'dc.creator'):
             self.authors.append(value)
 
@@ -419,21 +454,51 @@ class Resolver:
         self.web = web_search
         self.cache = cache
 
+    def _hydrate_venue(self, paper, link, deadline):
+        """Recover metadata for an old receipt/cache entry without changing its URL."""
+        if verified_venue(link.venue) or time.monotonic() >= deadline:
+            return link
+        if link.kind == 'open_access' and _arxiv_from_url(link.url):
+            return replace(link, venue='arXiv（预印本）')
+        doi = normalize_doi(link.doi) or normalize_doi(link.url)
+        if doi:
+            checked = self.bib.doi(replace(paper, doi=doi), doi, deadline, 'venue_doi')
+            if checked and checked.doi == doi and checked.venue:
+                return replace(link, venue=checked.venue)
+        if link.kind != 'researchgate' and time.monotonic() < deadline:
+            checked = self.bib.article(paper, link.url, deadline, 'venue_page')
+            if checked and checked.url == link.url and checked.venue:
+                return replace(link, venue=checked.venue)
+        if link.kind == 'publisher' and time.monotonic() < deadline:
+            checked = self.bib.search(paper, deadline)
+            if checked and checked.venue and (checked.url == link.url or bool(doi and checked.doi == doi)):
+                return replace(link, venue=checked.venue)
+        return link
+
     def resolve(self, cards, *, source_html=None, seconds=30):
         deadline = time.monotonic() + max(0, seconds)
+        cards = list(cards)
         basic = [Paper.from_card(card) for card in cards]
         papers = _source_hints(basic, source_html)
         found, open_items, web_queue = {}, {}, {}
         # Reserve roughly half of the budget for the optional search round.
         cross_end = time.monotonic() + ((deadline - time.monotonic()) * .55 if self.web else (deadline - time.monotonic()))
-        for original, paper in zip(basic, papers):
+        for card, original, paper in zip(cards, basic, papers):
             if not paper.title or paper.key in found or paper.key in open_items or paper.key in web_queue:
                 continue
             previous = self.cache.get(paper.key) if self.cache else None
             if previous is None and self.cache and original.key != paper.key:
                 previous = self.cache.get(original.key)
-            if previous:
-                found[paper.key] = replace(previous, method='cache')
+            carried = card.get('_verified_link')
+            if not isinstance(carried, Link) or carried.kind == 'search' or not _stored_link(carried):
+                carried = None
+            if carried or previous:
+                base = carried or replace(previous, method='cache')
+                if (carried and previous and not carried.venue and previous.venue and
+                        (base.url == previous.url or base.doi and base.doi == previous.doi)):
+                    base = replace(base, venue=previous.venue)
+                enriched = self._hydrate_venue(paper, base, cross_end) if journal_needs_lookup(paper.journal) else base
+                found[paper.key] = replace(enriched, method='venue_refresh') if enriched.venue != base.venue else enriched
                 continue
             link = self.bib.doi(paper, paper.doi, cross_end, 'source_doi') if paper.doi and time.monotonic() < cross_end else None
             if (not link or link.kind != 'publisher') and paper.source_page and time.monotonic() < cross_end:
@@ -442,7 +507,9 @@ class Resolver:
                 better = self.bib.search(paper, cross_end) if time.monotonic() < cross_end else None
                 link = better or link
             if link and link.kind == 'publisher':
-                found[paper.key] = link
+                found[paper.key] = (self._hydrate_venue(paper, link, cross_end)
+                                    if not link.venue and link.method == 'source_page' and journal_needs_lookup(paper.journal)
+                                    else link)
                 continue
             if not link and paper.arxiv and time.monotonic() < cross_end:
                 link = self.bib.article(paper, 'https://arxiv.org/abs/' + paper.arxiv, cross_end, 'source_repository')

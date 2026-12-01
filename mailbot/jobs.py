@@ -10,12 +10,12 @@ from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path as _Path
-from premailer import transform as inline_css
 import re
 import urllib.error
 import urllib.request
 
-from .paper_links import (LinkCache, Paper, Resolver, ResponsesLookup, render_link_html, scholar_link)
+from . import digest_layout as layout
+from .paper_links import LinkCache, Paper, Resolver, ResponsesLookup, scholar_link
 
 logger = logging.getLogger("mailbot")
 
@@ -45,100 +45,24 @@ def _save_summary_payload(entries: list[dict], path: Path | None = None, meta: d
 
 
 def _article_card_html(a: dict, link=None) -> str:
-    tzh = escape(str(a.get('title_zh') or '').strip())
-    ten = escape(str(a.get('title_en') or '').strip())
-    authors = escape(str(a.get('authors') or '').strip())
-    journal = escape(str(a.get('journal') or '').strip())
-    bullets = [escape(str(b)) for b in (a.get('bullets') or []) if str(b or '').strip()]
-    rel = escape(str(a.get('relevance') or '').strip())
-    link_anchor = render_link_html(link)
-    link_html = f'<div style="margin-bottom:6px;font-size:12px;">{link_anchor}</div>' if link_anchor else ''
-    journal_html = (
-        f"<div style=\"font-size:12px;color:#4b5563;margin-bottom:4px;\">期刊/来源：{journal}</div>"
-        if journal else ""
-    )
-    lis = ''.join(f"<li>{b}</li>" for b in bullets[:3])
-    return f"""
-<div style=\"border:1px solid #e5e7eb;border-radius:10px;padding:10px 12px;margin:10px 0;\">
-  <div style=\"font-weight:700;font-size:15px;line-height:1.35;margin-bottom:6px;\">
-    <span style=\"color:#111827;\">中文标题：</span><span style=\"color:#111827;\">{tzh}</span>
-  </div>
-  <div style=\"font-size:12px;color:#374151;margin-bottom:4px;\">English Title: {ten}</div>
-  {journal_html}
-  <div style=\"font-size:12px;color:#6b7280;margin-bottom:6px;\">Authors: {authors}</div>
-  {link_html}
-  <div>
-    <div style=\"font-weight:600;color:#111827;margin-bottom:4px;\">要点</div>
-    <ul style=\"margin:0;padding-left:18px;\">{lis}</ul>
-    <div style=\"font-size:12px;color:#059669;margin-top:6px;\">相关性：{rel}</div>
-  </div>
-</div>
-"""
+    return layout.card_fragment(a,link)
 
 
 def _render_summary_html(items: list[tuple[object, str]], folder: str) -> str:
-    # items: list of (message, summary_text or rendered HTML)
-    now = datetime.now().strftime('%Y-%m-%d %H:%M')
-    def _bullets(text: str) -> str:
-        lines = [l.strip() for l in (text or '').splitlines()]
-        lis = []
-        for l in lines:
-            if not l:
-                continue
-            if l.startswith(('- ', '• ', '* ')):
-                l = l[2:].strip()
-            lis.append(f"<li>{l}</li>")
-        return "<ul style=\"margin:0; padding-left:18px;\">" + "".join(lis) + "</ul>"
-
-    def _card(a: dict) -> str:
-        return _article_card_html(a)
-
-    def _cards(articles: list[dict]) -> str:
-        if not articles:
-            return ""
-        return "".join(_card(a) for a in articles)
-
-    def _safe_json_loads(s: str):
-        try:
-            import json as _json
-            return _json.loads(s)
-        except Exception:
-            return None
-
-    def _looks_like_html(s: str) -> bool:
-        if not s:
-            return False
-        s = s.strip()
-        return s.startswith('<') and ('</' in s or '/>' in s)
-
-    cards = []
-    for m, summ in items:
-        subj = decode_subject(m)
-        body = (summ if _looks_like_html(summ) else _bullets(summ)) if summ else "<div style=\"color:#888;\">(empty)</div>"
-        cards.append(
-            f"""
-            <li style=\"margin-bottom:14px;\">
-              <div style=\"font-weight:600; margin-bottom:6px;\">{subj}</div>
-              {body}
-            </li>
-            """
-        )
-
-    html = f"""
-    <html>
-      <body>
-        <div style=\"max-width:760px;margin:0 auto;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#1f2937;\">
-          <div style=\"background:#f3f4f6;border:1px solid #e5e7eb;border-radius:8px;padding:12px 16px;margin:12px 0;\">
-            <div style=\"font-size:16px;font-weight:600;\">机器总结 · {folder}</div>
-            <div style=\"font-size:12px;color:#6b7280;\">生成时间：{now}</div>
-          </div>
-          <ol style=\"margin:0;padding-left:20px;\">{''.join(cards)}</ol>
-          <div style=\"margin-top:12px;font-size:12px;color:#9ca3af;\">自动生成 · 如有误请忽略</div>
-        </div>
-      </body>
-    </html>
-    """
-    return inline_css(html)
+    """Both scheduled and manual summaries preserve each source and empty result."""
+    def body(result):
+        if isinstance(result,layout.CardFragment) and result:
+            return result
+        lines=[line.strip() for line in (result or '').splitlines() if line.strip()]
+        if not lines:return '<div>(empty)</div>'
+        lis=''.join('<li>'+escape(re.sub(r'^[-•*] ', '', line))+'</li>' for line in lines)
+        return '<ul>'+lis+'</ul>'
+    groups=''.join(f'<li><div>{escape(decode_subject(m))}</div>{body(summ)}</li>' for m,summ in items)
+    now=datetime.now().strftime('%Y-%m-%d %H:%M')
+    raw=(f'<!doctype html><html><head><meta charset="utf-8"></head><body><div>'
+         f'<div><h2>机器总结 · {escape(folder)}</h2><div>生成时间：{now}</div></div>'
+         f'<ol>{groups}</ol><div>自动生成 · 如有误请忽略</div></div></body></html>')
+    return layout.style_digest(raw,'summary')
 
 
 from .imap_client import (
@@ -1323,7 +1247,7 @@ def _summary_paper_link_renderer(cfg, *, use_mock):
     """Keep link discovery opt-in and bounded across the existing summary cycle."""
     options = cfg.get('paper_links') or {}
     if use_mock or not isinstance(options, dict) or not options.get('enabled', False):
-        return lambda articles, source_html: ''.join(_article_card_html(a) for a in articles)
+        return lambda articles, source_html: layout.CardFragment(''.join(_article_card_html(a) for a in articles))
 
     web = None
     if options.get('web_search', True):
@@ -1357,7 +1281,7 @@ def _summary_paper_link_renderer(cfg, *, use_mock):
         if articles:
             kinds = {k: sum(x is not None and x.kind == k for x in links) for k in ('publisher', 'open_access', 'researchgate', 'search')}
             logger.info('Paper links: cards=%d kinds=%s', len(articles), kinds)
-        return ''.join(_article_card_html(a, link) for a, link in zip(articles, links))
+        return layout.CardFragment(''.join(_article_card_html(a, link) for a, link in zip(articles, links)))
 
     return render
 
@@ -1744,7 +1668,7 @@ def summarize_job(cfg: dict):
                         pairs.append((uid, msg, cards_html))
                     else:
                         if not _txt:
-                            _txt = "<div style=\"color:#888;\">本次 Alert 中的论文与当前研究方向相关性较低，未推荐具体文章。</div>"
+                            _txt = "本次 Alert 中的论文与当前研究方向相关性较低，未推荐具体文章。"
                         pairs.append((uid, msg, _txt))
 
             for i in range(0, len(pairs), batch_size):
@@ -1755,6 +1679,7 @@ def summarize_job(cfg: dict):
                 folder_label = "INBOX关键词" if scan_mode == 'inbox_keyword' else folder
                 subject = f"{pref.get('summarize','[机器总结]')} {folder_label}（{len(batch)}封）"
                 out = build_email(subject, imap['email'], imap['email'], html, None)
+                out[layout.HEADER] = layout.VERSION
                 pending = None
                 if scan_mode == 'inbox_keyword':
                     keys = [_inbox_summary_key(m, f"{imap['email']}|{folder}|{uidv}|{uid}")

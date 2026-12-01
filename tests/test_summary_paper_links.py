@@ -41,6 +41,15 @@ class SummaryLinkStagingTest(unittest.TestCase):
             self.assertIn(CARD['title_en'], html)
             self.assertIn('https://scholar.google.com/scholar?', html)
 
+    def test_summary_uses_the_verified_venue_not_the_truncated_fragment(self):
+        card=dict(CARD,journal='文字截断：Journal of ...')
+        link=links.Link('https://doi.org/10.1103/abc-xyz','publisher','source_doi',
+                        venue='Mechanics & Materials')
+        rendered=jobs._article_card_html(card,link)
+        self.assertIn('Mechanics &amp; Materials',rendered)
+        self.assertNotIn('Journal of ...',rendered)
+        self.assertIn('未核验',jobs._article_card_html(card))
+
     def test_rendered_link_is_not_taken_from_model_card_field(self):
         card = dict(CARD, url='javascript:alert(1)', link='https://example.invalid/unverified')
         html = jobs._article_card_html(card)

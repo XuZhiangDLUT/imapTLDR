@@ -13,7 +13,9 @@ import unicodedata
 
 from bs4 import BeautifulSoup, NavigableString
 
-from .paper_links import Link, Paper, _article_source_hint, normalize_doi, render_link_html, scholar_link
+from . import digest_layout as layout
+from .paper_links import (Link, Paper, _article_source_hint, journal_needs_lookup,
+                          normalize_doi, render_link_html, scholar_link, verified_venue)
 
 PAPER_FOLDERS = (
     'AdvMaterial', 'AFM', 'TWS', 'CompositeStruct', 'Adv.Sci.', 'IJMS', 'JSV',
@@ -137,7 +139,8 @@ def _card_from_html(box, source_id, *, old, own, index):
         source_url = a['href']
         kind = a.get('data-paper-link') or ''
         if own and kind in ('publisher', 'open_access', 'researchgate'):
-            candidate = Link(source_url, kind, 'carried_forward', normalize_doi(a.get('data-paper-doi')), title_en or title_zh)
+            candidate = Link(source_url, kind, 'carried_forward', normalize_doi(a.get('data-paper-doi')),
+                             title_en or title_zh, verified_venue(a.get('data-paper-venue')))
             if render_link_html(candidate):
                 link = candidate
                 break
@@ -157,7 +160,8 @@ def parse_source(html, text, kind, source_id):
     p = BeautifulSoup(html or '', 'html.parser')
     if kind != 'translation' and html:
         own = kind == 'weekly'
-        marked = p.select('[data-imaptldr-paper="1"]') if own else []
+        selector = '[data-imaptldr-paper="1"]' if own else '[data-reader-card="1"]'
+        marked = p.select(selector)
         containers = marked or [d.parent for d in p.find_all('div') if _direct_marker(d)]
         if containers:
             # A malformed/ambiguous marker must not be silently discarded.
@@ -330,21 +334,21 @@ def merge_cards(cards):
 
 
 def attach_links(cards,resolver, seconds):
-    missing=[c for c in cards if c.link is None]
+    missing=[c for c in cards if c.link is None or (not c.link.venue and journal_needs_lookup(c.journal))]
     if not missing:
         return
     try:
-        links = resolver.resolve([c.metadata() for c in missing],seconds=seconds)
+        rows=[dict(c.metadata(), _verified_link=c.link) if c.link else c.metadata() for c in missing]
+        links=resolver.resolve(rows,seconds=seconds)
     except Exception:
-        links = []
+        links=[]
     for i,c in enumerate(missing):
-        c.link=(links[i] if i<len(links) else None) or scholar_link(Paper.from_card(c.metadata()))
-
-
-_EMAIL_SANS = "'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',Arial,sans-serif"
-_EMAIL_SERIF = "Georgia,'Times New Roman',serif"
-_LINK_COLORS = {'publisher': ('#1e40af','#eaf1ff'), 'open_access': ('#0f583e','#e9f8ef'),
-                'researchgate': ('#115e59','#e8f7f5'), 'search': ('#475569','#eef2f7')}
+        updated=links[i] if i<len(links) else None
+        if c.link:
+            if updated and updated.url==c.link.url and updated.kind==c.link.kind:
+                c.link=updated
+        else:
+            c.link=updated or scholar_link(Paper.from_card(c.metadata()))
 
 
 def volume_number(part, total):
@@ -353,54 +357,18 @@ def volume_number(part, total):
 
 
 def mail_html(cards, folder, part, total, source_count, week, *, start_index=1):
-    """Use inline styles for mail clients; keep fields readable without CSS."""
-    esc=lambda x:escape(str(x or ''),quote=True)
-    article=[]
+    articles=[]
     for index,c in enumerate(cards,start_index):
-        carry=('<span style="margin-left:8px;padding:2px 7px;background:#eef2f7;color:#475569;'
-               'border-radius:4px;white-space:nowrap;">往期未读</span>') if c.carry else ''
-        zh=(f'<div style="font-size:18px;line-height:1.45;font-weight:700;color:#10264a;margin:6px 0 1px;">'
-            f'<span style="color:#526580;font-size:11px;font-weight:600;">中文标题：</span> {esc(c.title_zh)}</div>') if c.title_zh else ''
-        en_style='font-size:16px;font-weight:400;' if zh else 'font-size:16px;font-weight:700;'
-        en=(f'<div style="font-family:{_EMAIL_SERIF};{en_style}line-height:1.5;color:#334c70;">'
-            f'<span style="font-family:{_EMAIL_SANS};font-size:11px;color:#526580;">English Title:</span> '
-            f'{esc(c.title_en)}</div>') if c.title_en else ''
-        journal=(f'<div style="margin-top:9px;font-size:13px;line-height:1.5;color:#0f583e;font-weight:600;">'
-                 f'<span style="background:#e9f8ef;padding:2px 5px;border-radius:3px;">期刊/来源：</span> '
-                 f'{esc(c.journal)}</div>') if c.journal else ''
-        authors=(f'<div style="margin-top:3px;font-size:13px;line-height:1.5;color:#475569;">'
-                 f'<span style="font-weight:600;">Authors:</span> {esc(c.authors)}</div>') if c.authors else ''
-        anchor=render_link_html(c.link)
-        if anchor and c.link:
-            ink,back=_LINK_COLORS[c.link.kind]
-            anchor=anchor.replace('<a ',f'<a data-paper-link="{esc(c.link.kind)}" data-paper-doi="{esc(c.link.doi)}" '
-                                  f'style="display:inline-block;padding:4px 10px;color:{ink};background:{back};'
-                                  'font-size:13px;font-weight:600;line-height:1.5;border-radius:5px;text-decoration:underline;" ',1)
-            anchor=f'<div style="margin-top:9px;">{anchor}</div>'
-        entries=''.join(f'<li style="margin:0 0 4px;">{esc(z)}</li>' for z in c.bullets[:3] if z)
-        bullets=(f'<div style="margin-top:12px;border-top:1px solid #e2e8f0;padding-top:9px;">'
-                 f'<strong style="font-size:13px;color:#1e40af;">研究要点</strong>'
-                 f'<ul style="margin:4px 0 0;padding-left:21px;font-size:14px;line-height:1.65;color:#24364c;">'
-                 f'{entries}</ul></div>') if entries else ''
-        reason=(f'<div style="margin-top:8px;padding:7px 9px;background:#fff7e6;border-left:3px solid #d99832;'
-                f'font-size:13px;line-height:1.55;color:#75430d;">'
-                f'<strong>相关性：</strong> {esc(c.relevance)}</div>') if c.relevance else ''
-        src_text='；'.join(c.provenance[:4])
-        source=(f'<div style="margin-top:8px;color:#536477;font-size:12px;line-height:1.5;overflow-wrap:anywhere;">'
-                f'<strong>来源：</strong> {esc(src_text)}</div>') if src_text else ''
-        article.append(f"""<div data-imaptldr-paper="1" data-paper-score="{c.score:.4f}" style="margin:0 0 16px;padding:12px 14px;background:#ffffff;border:2px solid #a1b5d3;border-left:5px solid #456ab3;border-radius:8px;overflow-wrap:break-word;">
-<div style="font-family:Arial,sans-serif;font-size:12px;font-weight:700;color:#1e40af;"><span style="padding:2px 6px;background:#eaf1ff;border-radius:4px;">#{index:02d}</span>{carry}</div>
-{zh}{en}{journal}{authors}{anchor}{bullets}{reason}{source}</div>""")
+        fields=dict(c.metadata(),bullets=c.bullets,relevance=c.relevance)
+        articles.append(layout.card_fragment(fields,c.link,index=index,score=c.score,carry=c.carry,provenance=c.provenance))
     first,last=start_index,start_index+len(cards)-1
     card_range=f' · 卡片 {first:02d}–{last:02d}' if cards else ''
     volume=volume_number(part,total)
-    heading=f"""<div style="margin:0 0 14px;padding:13px 15px;background:#eaf1ff;border:1px solid #d2e1fa;border-left:4px solid #315fbc;border-radius:8px;">
-<h2 style="margin:0 0 5px;color:#10264a;font-size:22px;line-height:1.35;">每周机器重整 · {esc(folder)}</h2>
-<div style="color:#334c70;font-size:13px;line-height:1.7;"><strong style="color:#1e40af;white-space:nowrap;">第 {volume} 封</strong> · {esc(week)} · {len(cards)} 篇{card_range} · 来源 {source_count} 封</div></div>"""
-    return (f'<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" '
-            f'content="width=device-width, initial-scale=1"></head><body style="margin:0;background:#f4f7fb;">'
-            f'<div style="max-width:880px;margin:0 auto;padding:12px;font-family:{_EMAIL_SANS};color:#24364c;">'
-            +heading+''.join(article)+'</div></body></html>')
+    raw=(f'<!doctype html><html><head><meta charset="utf-8"></head><body><div>'
+         f'<div><h2>每周机器重整 · {escape(folder)}</h2><div><strong>第 {volume} 封</strong> · '
+         f'{escape(week)} · {len(cards)} 篇{card_range} · 来源 {source_count} 封</div></div>'
+         +''.join(articles)+'</div></body></html>')
+    return layout.style_digest(raw,'weekly')
 
 
 def stable_digest_key(account, folder, uidv, refs, cards, width=25):

@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo
 
 from imapclient.exceptions import IMAPClientError
 
+from . import digest_layout as layout
 from .config import load_config
 from .imap_client import build_email, connect, fetch_raw, parse_message, pick_html_or_text
 from .paper_links import LinkCache, Resolver, ResponsesLookup
@@ -211,6 +212,8 @@ def _part_message(plan,part,account):
     msg.replace_header('Message-ID',part['mid'])
     msg[ID_HEADER]=part['id']
     msg[VERSION_HEADER]=STATE_VERSION
+    if f'data-imaptldr-reader="{layout.VERSION}"' in part['html']:
+        msg[layout.HEADER]=layout.VERSION
     return msg
 
 

@@ -41,6 +41,53 @@ class Bib(pl.Bibliography):
 
 
 class PaperLinksTest(unittest.TestCase):
+    def test_container_title_from_exact_crossref_match_becomes_venue(self):
+        data=work();data['container-title']=['Journal of the Mechanics and Physics of Solids']
+        data['short-container-title']=['J. Mech. Phys. Solids']
+        card=dict(ARTICLE,journal='邮件中显示截断：... of the Mechanics and Physics of ...',doi=DOI)
+        result=pl.Resolver(Bib([data])).resolve([card])[0]
+        self.assertEqual(result.venue,data['container-title'][0])
+        self.assertEqual(pl.display_journal(card['journal'],result),result.venue)
+        wrong=pl.Resolver(Bib([dict(data,author=[{'family':'Other'}])])).resolve([card])[0]
+        self.assertEqual(wrong.kind,'search')
+        self.assertEqual(pl.display_journal(card['journal'],wrong),'未核验')
+        self.assertEqual(pl.display_journal('',wrong),'未核验')
+        self.assertEqual(pl.display_journal('Science',wrong),'Science')
+
+    def test_verified_publisher_citation_journal_ignores_site_name(self):
+        url='https://www.sciencedirect.com/science/article/pii/S123456789'
+        citation=f'<meta name="citation_title" content="{TITLE}"><meta property="og:site_name" content="ScienceDirect">'
+        venue='<meta name="citation_journal_title" content="Composite Structures">'
+        bib=Bib(pages={url:(citation+venue).encode()})
+        card=dict(ARTICLE,journal='截断…',source_url=url)
+        self.assertEqual(pl.Resolver(bib).resolve([card])[0].venue,'Composite Structures')
+        res=pl.Resolver(Bib(pages={url:citation.encode()})).resolve([card])[0]
+        self.assertEqual((res.kind,res.venue),('publisher',''))
+
+    def test_researchgate_is_not_a_venue_and_arxiv_is_marked_as_preprint(self):
+        rg='https://www.researchgate.net/publication/234567890_verified_paper'
+        arxiv='https://arxiv.org/abs/2611.12345'
+        page=(f'<meta name="citation_title" content="{TITLE}">'
+              '<meta name="citation_journal_title" content="Fake publisher">').encode()
+        bib=Bib(pages={rg:page,arxiv:page}); paper=pl.Paper(TITLE)
+        self.assertEqual(bib.article(paper,rg,time.monotonic()+3,'x').venue,'')
+        self.assertEqual(bib.article(paper,arxiv,time.monotonic()+3,'x').venue,'arXiv（预印本）')
+
+    def test_old_link_cache_hydrates_once_without_changing_link(self):
+        card=dict(ARTICLE,journal='J. Mech. Phys. Solids')
+        original=pl.Link('https://doi.org/'+DOI,'publisher','cache',DOI,TITLE)
+        record=work(); record['container-title']=['Journal of the Mechanics and Physics of Solids']
+        bib=Bib([record]); calls=[]
+        with tempfile.TemporaryDirectory() as d:
+            cache=pl.LinkCache(Path(d)/'links.sqlite3')
+            key=pl.Paper.from_card(card).key; cache.put(key,original)
+            solver=pl.Resolver(bib,cache=cache)
+            self.assertFalse(solver.resolve([card],seconds=0)[0].venue)
+            recovered=solver.resolve([card])[0]
+            self.assertEqual((recovered.url,recovered.venue),(original.url,record['container-title'][0]))
+            self.assertEqual(solver.resolve([card])[0].venue,recovered.venue)
+            self.assertEqual(bib.requests,['/'+DOI])
+
     def test_source_doi_has_priority_and_clears_tracking(self):
         bio = Bib([work()])
         html = f'<a href="https://doi.org/{DOI}?user=private"><b>{TITLE}</b></a>'
