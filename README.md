@@ -27,6 +27,7 @@ mailbot/
 scripts/                # 调试脚本（test_gemini_x666、count_folder_messages…）
 apps-script/            # Google Apps Script 邮件转发器（Gmail / Scholar 快讯）
 data/                   # 摘要 JSON 日志，便于回溯
+prompts/                # 随仓库维护的通用研究筛选规则
 Prompt.txt               # 摘要提示模版，可自定义
 config(.example).json    # 主配置，需填写 QQ IMAP 授权码等
 run.py                   # CLI 入口，支持 summarize / summarize_job
@@ -57,6 +58,7 @@ run.py                   # CLI 入口，支持 summarize / summarize_job
    ```
    - 填写 `imap.email`、`imap.password`（QQ IMAP 授权码）、`llm` 中的 API Key。
    - 根据自己邮箱结构设置 `summarize.folders`、`translate.folders` 等。
+   - 首次配置时如果还没有 `Prompt.txt`，可以复制 `prompt.example.txt` 到 `Prompt.txt` 后再调整研究方向。
 4. **首跑验证**（单次 summarize）：
    ```powershell
    python run.py summarize INBOX 3
@@ -215,6 +217,12 @@ configure `llm.tasks.reorg` with a Responses-capable model (the deployed choice 
 - `paper_links.enabled` turns on link enrichment for both timed and one-shot
   summaries. Weekly reorganization uses the same resolver/cache and shows a
   Google Scholar search link when a paper page cannot be independently verified.
+
+### 共享的连续损伤力学筛选规则
+
+在自定义 `Prompt.txt` 的「我的核心研究方向」部分、`# 输出要求` 之前，单独一行放置 `{{IMAPTLDR_CDM_PROFILE}}`，即可启用仓库维护的连续损伤力学规则。`prompt.example.txt` 已包含该写法。定时总结、手动总结和每周重整的文本提取都会在读取提示词时展开标记；不含标记的既有自定义提示词不受影响。每周重整仍可通过 `reorg.prompt_file` 使用单独的模板。
+
+共享规则覆盖损伤本构与标定、局部化与正则化、结构优化、数据驱动与计算加速，并区分真实的损伤演化耦合、简化损伤指标和预设失效的 fail-safe 设计。个人研究画像留在 Git 忽略的 `Prompt.txt`，不必提交到仓库。
 
 ### 总结与重整的邮件阅读版式
 

@@ -17,6 +17,7 @@ import urllib.request
 
 from . import digest_layout as layout
 from .paper_links import LinkCache, Paper, Resolver, ResponsesLookup, scholar_link
+from .research_prompt import read_research_prompt
 
 logger = logging.getLogger("mailbot")
 
@@ -1417,7 +1418,7 @@ def summarize_job(cfg: dict):
         )
 
     prompt_path = Path(task.get('prompt_file') or 'Prompt.txt')
-    prompt = prompt_path.read_text(encoding='utf-8') if prompt_path.exists() else '请用中文进行总结，并给出结构化要点。'
+    prompt = read_research_prompt(prompt_path, fallback='请用中文进行总结，并给出结构化要点。')
 
     folders = sum_cfg.get('folders', DEFAULT_SUMMARY_FOLDERS)
     inbox_keywords = [

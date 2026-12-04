@@ -20,6 +20,7 @@ from .jobs import (
     _summary_paper_link_renderer,
     _render_summary_html,
 )
+from .research_prompt import read_research_prompt
 from .utils import rough_token_count
 
 logger = logging.getLogger("mailbot")
@@ -78,7 +79,7 @@ def summarize_once(cfg: dict, folder: str | None = None, batch: int = 5):
         use_mock = bool(task["mock"])
         render_final_cards = _summary_paper_link_renderer(cfg, use_mock=use_mock)
         prompt_path = Path(task.get("prompt_file") or "Prompt.txt")
-        prompt = prompt_path.read_text(encoding="utf-8") if prompt_path.exists() else "Summarize in Chinese."
+        prompt = read_research_prompt(prompt_path, fallback="Summarize in Chinese.")
         cli = _build_openai_for_task(task)
 
         # 手动一次性总结的兜底模型配置（与 summarize_job 保持一致）

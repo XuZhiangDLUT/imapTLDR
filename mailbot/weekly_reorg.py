@@ -26,6 +26,7 @@ from . import digest_layout as layout
 from .config import load_config
 from .imap_client import build_email, connect, fetch_raw, parse_message, pick_html_or_text
 from .paper_links import LinkCache, Resolver, ResponsesLookup
+from .research_prompt import read_research_prompt
 from .weekly_cards import (ID_HEADER, JOURNAL_ROOT, OUTPUT_PREFIX, PAPER_FOLDERS, STATE_VERSION, VERSION_HEADER,
                            TextSource, WeeklyModel, attach_links, mail_html, merge_cards, parse_source,
                            plan_text_requests, stable_digest_key, subject_kind, volume_number)
@@ -448,7 +449,7 @@ def _task(cfg,name):
 
 
 def _profile(path):
-    text=path.read_text(encoding='utf-8-sig')
+    text=read_research_prompt(path)
     start=text.find('我的核心研究方向')
     if start>=0:
         text=text[start:]
