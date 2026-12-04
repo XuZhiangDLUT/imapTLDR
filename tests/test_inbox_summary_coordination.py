@@ -58,6 +58,16 @@ class Mailbox:
     def fetch(self, uids, fields):
         return {uid: {b'BODY[HEADER]': self.messages[uid].as_bytes()} for uid in uids if uid in self.messages}
 
+    def get_flags(self, uids):
+        return {uid: (b'\\Seen',) if uid in self.seen else () for uid in uids
+                if self.folders.get(uid) == self.selected}
+
+    def add_flags(self, uids, flags, silent=False):
+        assert flags == [b'\\Seen']
+        for uid in uids:
+            assert self.folders.get(uid) == self.selected
+            self.seen.add(uid)
+
     def append(self, client, folder, msg):
         uid = max(self.messages, default=0) + 1
         self.messages[uid] = jobs.parse_message(msg.as_bytes())
@@ -179,6 +189,65 @@ class InboxSummaryCoordinationTests(unittest.TestCase):
         records = jobs._load_summarized_inbox()
         self.assertNotIn(self.key(), records)
         self.assertIn(self.key(second), records)
+        self.assertNotIn(self.uid, self.box.seen)
+        self.assertIn(second, self.box.seen)
+
+    def test_summary_marks_only_delivered_sources_and_leaves_digest_unread(self):
+        skipped = self.box.original(subject='Unrelated alert')
+        empty = self.box.original()
+        self.box.messages[empty].set_content(' ')
+
+        def append_while_sources_unread(*args):
+            self.assertEqual(self.box.seen, set())
+            self.box.append(*args)
+
+        with patch.object(jobs, 'append_unseen', side_effect=append_while_sources_unread):
+            jobs.summarize_job(self.cfg)
+        self.assertEqual(self.box.seen, {self.uid})
+        self.assertEqual(len(self.box.outputs), 1)
+        self.assertNotIn(self.box.outputs[0], self.box.seen)
+        self.assertNotIn(self.key(skipped), jobs._load_summarized_inbox())
+        self.assertNotIn(self.key(empty), jobs._load_summarized_inbox())
+        self.assertEqual(self.box.archived, [])
+
+    def test_failed_store_is_recovered_without_repeating_model_or_append(self):
+        with patch.object(self.box, 'add_flags', return_value=None):
+            with self.assertRaisesRegex(OSError, '标已读未确认'):
+                jobs.summarize_job(self.cfg)
+        self.assertNotIn(self.uid, self.box.seen)
+        self.assertTrue(jobs._load_pending_inbox_summary())
+        self.assertIn(self.key(), jobs._load_summarized_inbox())
+        self.model.reset_mock()
+        jobs.summarize_job(self.cfg)
+        self.model.assert_not_called()
+        self.assertEqual(self.box.seen, {self.uid})
+        self.assertEqual(len(self.box.outputs), 1)
+        self.assertFalse(jobs._load_pending_inbox_summary())
+
+    def test_summary_first_keeps_translation_queued_until_delivery(self):
+        self.cfg['translate']['delete_translated_email'] = False
+        already_read = self.box.original()
+        self.box.seen.add(already_read)
+        jobs.summarize_job(self.cfg)
+        self.assertEqual(self.box.seen, {self.uid, already_read})
+        self.assertEqual(jobs._load_summarized_inbox()[self.key()]['uids'], [self.uid])
+        with patch.object(jobs, 'append_unseen', side_effect=OSError('translation append failed')):
+            with self.assertRaises(OSError):
+                jobs.translate_job(self.cfg)
+        self.assertEqual(jobs._load_summarized_inbox()[self.key()]['uids'], [self.uid])
+        jobs.translate_job(self.cfg)
+        jobs.translate_job(self.cfg)
+        self.assertEqual(len(self.box.outputs), 2)
+        self.assertIsInstance(jobs._load_summarized_inbox()[self.key()], str)
+        self.assertEqual(self.box.folders[self.uid], 'INBOX')
+
+    def test_explicit_inbox_folder_summary_keeps_translation_handoff(self):
+        self.cfg['summarize'] = {'folders': ['INBOX'], 'save_summary_json': False}
+        jobs.summarize_job(self.cfg)
+        self.assertEqual(self.box.seen, {self.uid})
+        jobs.translate_job(self.cfg)
+        self.assertEqual(len(self.box.outputs), 2)
+        self.assertEqual(self.box.archived, [self.uid])
 
     def test_fallback_success_can_finish_summary(self):
         self.model.side_effect = [(FAILURE, '', {}), (FAILURE, '', {}), (SUCCESS, '', {})]
@@ -251,9 +320,11 @@ class InboxSummaryCoordinationTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 jobs.summarize_job(self.cfg)
         self.assertEqual(self.box.outputs, [])
+        self.assertNotIn(self.uid, self.box.seen)
         jobs.summarize_job(self.cfg)
         self.assertEqual(len(self.box.outputs), 1)
         self.assertIn(self.key(), jobs._load_summarized_inbox())
+        self.assertIn(self.uid, self.box.seen)
 
     def test_new_translation_then_summary_then_idempotent_archive(self):
         orig = self.box.messages[self.uid]
@@ -273,6 +344,7 @@ class InboxSummaryCoordinationTests(unittest.TestCase):
             self.assertNotIn(self.uid, self.box.seen)
             self.assertEqual(self.box.archived, [])
             jobs.summarize_job(self.cfg)
+            self.assertIn(self.uid, self.box.seen)
             jobs.translate_job(self.cfg)  # archive now that summary is complete
             render.assert_not_called()
         self.assertEqual(len(self.box.outputs), 2)  # one translation, one summary
@@ -313,7 +385,7 @@ class InboxSummaryCoordinationTests(unittest.TestCase):
         self.assertEqual(len(self.box.outputs), 1)
         html, _ = jobs.pick_html_or_text(self.box.messages[self.box.outputs[0]])
         self.assertIn(publisher.url, html)
-        self.assertNotIn(self.uid, self.box.seen)
+        self.assertIn(self.uid, self.box.seen)
 
     def test_translation_only_mail_retains_existing_cleanup(self):
         self.box.messages[self.uid].replace_header('Subject', 'Only translate this alert')
@@ -374,16 +446,19 @@ class InboxSummaryCoordinationTests(unittest.TestCase):
         self.model.assert_not_called()
         self.assertIn(['UID', '1:2'], self.box.searches)
         self.assertIn(self.key(), jobs._load_summarized_inbox())
+        self.assertNotIn(self.uid, self.box.seen)
 
     def test_unknown_uidvalidity_does_not_apply_old_lower_bound(self):
         pending = self.interrupted_digest()
         pending['first_uid'] = 1000
         jobs._write_inbox_state(self.pending, pending)
         with patch.object(self.box, 'folder_status', return_value={b'UIDNEXT': 3}):
-            jobs.summarize_job(self.cfg)
+            with self.assertRaisesRegex(OSError, 'UIDVALIDITY'):
+                jobs.summarize_job(self.cfg)
         self.model.assert_not_called()
         self.assertIn(['UID', '1:2'], self.box.searches)
         self.assertIn(self.key(), jobs._load_summarized_inbox())
+        self.assertNotIn(self.uid, self.box.seen)
 
     def test_missing_uidnext_is_obtained_from_folder_status(self):
         self.interrupted_digest()

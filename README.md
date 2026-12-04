@@ -87,6 +87,7 @@ run.py                   # CLI 入口，支持 summarize / summarize_job
 ### `summarize`
 - `cron`: Cron 表达式数组，用于 APScheduler（如 `0 7 * * *`）。
 - `folders`: 需要被合并摘要的 QQ 文件夹，支持 “其他文件夹/xxx” 形式。
+- `inbox_keywords`: 额外按主题处理 INBOX 未读邮件。成功写入总结且保存完成记录后，才将本批原件标为已读；未匹配、空内容或总结失败的原件保留未读，新生成的总结邮件保持未读。对同时命中翻译规则的原件，标已读前会保存待翻译 UID；翻译任务继续沿用已有的归档设置。
 - `batch_size`: `run.py summarize` 单次处理上限。
 - `chunk_tokens`: 根据 Rough Token 估算分段，LLM 输入更稳定。
 - `unseen_fetch_chunk` / `max_unseen_per_run_per_folder` / `scan_order`: 控制 IMAP 拉取与截断策略。

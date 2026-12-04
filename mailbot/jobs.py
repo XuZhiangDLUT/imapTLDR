@@ -2,6 +2,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Iterable
 from html import escape
+from itertools import chain
 from time import monotonic
 from openai import OpenAI
 from bs4 import BeautifulSoup, NavigableString
@@ -384,7 +385,7 @@ _SUMMARIZED_INBOX_TTL_DAYS = 90
 
 
 def _load_summarized_inbox() -> dict:
-    """读取 INBOX 原件的总结完成记录（键 -> 完成时间）。"""
+    """读取完成记录：时间戳，或附带待翻译 UID 的记录。"""
     try:
         data = json.loads(_SUMMARIZED_INBOX_PATH.read_text(encoding='utf-8'))
         if isinstance(data, dict):
@@ -413,7 +414,8 @@ def _write_inbox_state(path: Path, data: dict) -> bool:
 def _save_summarized_inbox(records: dict) -> bool:
     """保存完成记录；摘要邮件与恢复日志用于处理写入失败及进程中断。"""
     cutoff = (datetime.now() - timedelta(days=_SUMMARIZED_INBOX_TTL_DAYS)).isoformat(timespec='seconds')
-    pruned = {k: v for k, v in records.items() if str(v) >= cutoff}
+    pruned = {k: v for k, v in records.items()
+              if str(v.get('completed_at', '') if isinstance(v, dict) else v) >= cutoff}
     return _write_inbox_state(_SUMMARIZED_INBOX_PATH, pruned)
 
 
@@ -437,10 +439,21 @@ def _load_pending_inbox_summary() -> dict:
             or not all(isinstance(k, str) and k for k in pending['keys'])
             or not isinstance(pending.get('completed_at'), str)):
         raise RuntimeError("INBOX 摘要恢复日志格式异常，暂停写出以避免重复摘要")
+    if 'source_uids' in pending:
+        sources = pending['source_uids']
+        translations = pending.get('translate_uids')
+        if (not isinstance(pending.get('uidvalidity'), str) or not pending['uidvalidity']
+                or not isinstance(sources, list) or len(sources) != len(pending['keys'])
+                or not all(type(uid) is int and uid > 0 for uid in sources)
+                or not isinstance(translations, list)
+                or not all(type(uid) is int and uid in sources for uid in translations)):
+            raise RuntimeError("INBOX 摘要恢复日志中的原件 UID 异常，暂停写出")
     return pending
 
 
-def _prepare_inbox_summary(c, folder: str, out, keys: list[str]) -> dict:
+def _prepare_inbox_summary(c, folder: str, out, keys: list[str], *,
+                           source_uidvalidity: str = '', source_uids: list[int] | None = None,
+                           translate_uids: list[int] | None = None) -> dict:
     """先保存写出意图；摘要存在但完成记录未落盘时可按 Message-ID 恢复。"""
     if _load_pending_inbox_summary():
         raise RuntimeError("尚有待恢复的 INBOX 摘要，不能覆盖恢复日志")
@@ -454,6 +467,11 @@ def _prepare_inbox_summary(c, folder: str, out, keys: list[str]) -> dict:
         'first_uid': int(status.get(b'UIDNEXT') or status.get('UIDNEXT') or 0),
         'uidvalidity': str(status.get(b'UIDVALIDITY') or status.get('UIDVALIDITY') or ''),
     }
+    if source_uids is not None:
+        if not source_uidvalidity or pending['uidvalidity'] != source_uidvalidity:
+            raise OSError("无法确认 INBOX 原件 UIDVALIDITY，保留原件等待重试")
+        pending['source_uids'] = source_uids
+        pending['translate_uids'] = translate_uids or []
     out[_SUMMARY_STATE_HEADER] = 'completed-v1'
     out[_SUMMARY_KEYS_HEADER] = json.dumps(keys, ensure_ascii=True)
     if not _write_inbox_state(_SUMMARIZED_INBOX_PENDING_PATH, pending):
@@ -484,6 +502,43 @@ def _inbox_summary_candidate_uids(c, pending: dict) -> list[int]:
     if not isinstance(uids, (list, tuple)) or not all(isinstance(uid, int) for uid in uids):
         raise OSError("INBOX UID 查询结果异常，保留摘要恢复日志等待重试")
     return sorted({uid for uid in uids if lower <= uid <= upper})
+
+
+def _record_inbox_summary(records: dict, pending: dict) -> bool:
+    """完成凭据和仍需处理的翻译同时写入，避免标已读后漏翻。"""
+    completed = pending['completed_at']
+    updates = dict.fromkeys(pending['keys'], completed)
+    translate_uids = set(pending.get('translate_uids', []))
+    for key, uid in zip(pending['keys'], pending.get('source_uids', [])):
+        if uid in translate_uids:
+            if not isinstance(updates[key], dict):
+                updates[key] = {'completed_at': completed, 'uidvalidity': pending['uidvalidity'], 'uids': []}
+            updates[key]['uids'].append(uid)
+    records.update(updates)
+    return _save_summarized_inbox(records)
+
+
+def _mark_inbox_summary_sources_seen(c, pending: dict):
+    """只在摘要已写入且完成记录已保存时运行；恢复时只认原 UID 命名空间。"""
+    sources = pending.get('source_uids')
+    if not sources:  # 兼容改动前的恢复日志，不追溯修改历史原件
+        return
+    status = c.select_folder('INBOX')
+    uidv = str(status.get(b'UIDVALIDITY') or status.get('UIDVALIDITY') or '')
+    if not uidv:
+        uidv = _folder_uidvalidity(c, 'INBOX')
+    if not uidv:
+        raise OSError("无法确认 INBOX UIDVALIDITY，保留标已读恢复日志")
+    if uidv != pending['uidvalidity']:
+        logger.warning("INBOX UIDVALIDITY 已变化，不标记旧 UID 为已读")
+        return
+    seen = b'\\Seen'
+    unread = [uid for uid, flags in c.get_flags(sources).items() if uid in sources and seen not in flags]
+    if unread:
+        c.add_flags(unread, [seen], silent=True)
+        if any(seen not in flags for flags in c.get_flags(unread).values()):
+            raise OSError("INBOX 原件标已读未确认，保留恢复日志以便重试")
+        logger.info("INBOX 总结投递后已将原件标为已读: %s 封", len(unread))
 
 
 def _recover_inbox_summary(c, records: dict, *, require_checkpoint: bool = False) -> dict:
@@ -524,13 +579,13 @@ def _recover_inbox_summary(c, records: dict, *, require_checkpoint: bool = False
                 raise OSError("待写出摘要不存在，但恢复日志无法更新；保留原件等待重试")
             logger.info("待恢复的 INBOX 摘要尚未写出，原件将重新尝试总结")
             return records
-        records.update({k: pending['completed_at'] for k in keys})
-        if not _save_summarized_inbox(records):
+        if not _record_inbox_summary(records, pending):
             logger.warning("已核对摘要存在，但本地完成记录仍未保存；保留恢复日志")
             if require_checkpoint:
                 raise OSError("INBOX 完成记录未保存，暂停新增摘要以保留恢复日志")
             return records
         logger.info("已从现有摘要恢复 INBOX 总结完成记录: %s 封", len(keys))
+    _mark_inbox_summary_sources_seen(c, pending)
     if not _write_inbox_state(_SUMMARIZED_INBOX_PENDING_PATH, {}) and require_checkpoint:
         raise OSError("无法清空已完成的摘要恢复日志，暂停新增摘要")
     return records
@@ -542,8 +597,10 @@ def _summarize_inbox_keywords(cfg: dict) -> list[str]:
 
 
 def _inbox_needs_summary(sub: str, cfg: dict) -> bool:
-    """与 summarize_job 的 INBOX 关键字通道同一判定：主题包含任一总结关键字。"""
-    return any(k in (sub or '') for k in _summarize_inbox_keywords(cfg))
+    """INBOX 显式列在总结文件夹中，或主题命中总结关键字。"""
+    folders = cfg.get('summarize', {}).get('folders', DEFAULT_SUMMARY_FOLDERS)
+    return (any(folder.upper() == 'INBOX' for folder in folders)
+            or any(k in (sub or '') for k in _summarize_inbox_keywords(cfg)))
 
 
 def _inbox_summary_key(msg, fallback_key: str) -> str:
@@ -1368,22 +1425,9 @@ def summarize_job(cfg: dict):
         for k in (sum_cfg.get('inbox_keywords', []) or [])
         if str(k).strip()
     ]
-    scan_plans: list[dict] = [
-        {
-            'folder': folder,
-            'mode': 'folder',
-            'mark_seen_after_summary': True,
-        }
-        for folder in folders
-    ]
-    if inbox_keywords:
-        scan_plans.append(
-            {
-                'folder': 'INBOX',
-                'mode': 'inbox_keyword',
-                'mark_seen_after_summary': False,
-            }
-        )
+    scan_plans = [('INBOX' if folder.upper() == 'INBOX' else folder, 'folder') for folder in folders]
+    if inbox_keywords and ('INBOX', 'folder') not in scan_plans:
+        scan_plans.append(('INBOX', 'inbox_keyword'))
 
     batch_size = int(sum_cfg.get('batch_size', 10))
     chunk_chars = int(sum_cfg.get('chunk_tokens', 16000))  # approx by chars
@@ -1418,12 +1462,10 @@ def summarize_job(cfg: dict):
     _maybe_save([])
     try:
         summarized_inbox = _load_summarized_inbox()
-        for plan in scan_plans:
-            folder = str(plan.get('folder') or 'INBOX')
-            scan_mode = str(plan.get('mode') or 'folder')
-            mark_seen_after_summary = bool(plan.get('mark_seen_after_summary', True))
-            uidv = _folder_uidvalidity(c, folder) if scan_mode == 'inbox_keyword' else ''
-            if scan_mode == 'inbox_keyword':
+        for folder, scan_mode in scan_plans:
+            is_inbox = folder == 'INBOX'
+            uidv = _folder_uidvalidity(c, folder) if is_inbox else ''
+            if is_inbox:
                 summarized_inbox = _recover_inbox_summary(c, summarized_inbox, require_checkpoint=True)
 
             if scan_mode == 'inbox_keyword':
@@ -1449,14 +1491,13 @@ def summarize_job(cfg: dict):
                 sub = decode_subject(msg)
                 if not pass_prefix(sub, excluded):
                     continue
-                if scan_mode == 'inbox_keyword':
-                    if not any(k in sub for k in inbox_keywords):
-                        continue
+                if scan_mode == 'inbox_keyword' and not any(k in sub for k in inbox_keywords):
+                    continue
+                if is_inbox:
                     rec_key = _inbox_summary_key(msg, f"{imap['email']}|{folder}|{uidv}|{uid}")
                     if rec_key in summarized_inbox:
                         logger.info(f"跳过已总结的 INBOX 原件: {sub} (uid={uid})")
                         continue
-                    logger.info(f"INBOX 总结关键字命中: {sub} (uid={uid})")
                 logger.info(f"待总结邮件: {sub} (uid={uid})")
                 html, txt = pick_html_or_text(msg)
                 plain = _extract_plain_for_summary(html, txt)
@@ -1464,10 +1505,10 @@ def summarize_job(cfg: dict):
                     f"总结文本提取: html_chars={len(html or '')}, txt_chars={len(txt or '')}, cleaned_chars={len(plain)}"
                 )
                 if not plain:
-                    if mark_seen_after_summary:
+                    if not is_inbox:
                         mark_seen(c, folder, uid)
                     else:
-                        logger.info(f"INBOX 关键字总结通道保留未读（空内容跳过）: {sub} (uid={uid})")
+                        logger.info(f"INBOX 总结保留未读（空内容跳过）: {sub} (uid={uid})")
                     continue
                 total_chars = len(plain)
                 total_tokens = rough_token_count(plain)
@@ -1575,7 +1616,7 @@ def summarize_job(cfg: dict):
                     submitted_entries.append(entry)
 
                     # INBOX 协调只认整封总结成功；错误文本和空结果不能放行归档。
-                    if scan_mode == 'inbox_keyword' and (
+                    if is_inbox and (
                         not (summary or '').strip() or '(summary timeout or error)' in summary
                     ):
                         summary_output_valid = False
@@ -1681,25 +1722,26 @@ def summarize_job(cfg: dict):
                 out = build_email(subject, imap['email'], imap['email'], html, None)
                 out[layout.HEADER] = layout.VERSION
                 pending = None
-                if scan_mode == 'inbox_keyword':
+                if is_inbox:
                     keys = [_inbox_summary_key(m, f"{imap['email']}|{folder}|{uidv}|{uid}")
                             for uid, m, _ in batch]
-                    pending = _prepare_inbox_summary(c, folder, out, keys)
+                    pending = _prepare_inbox_summary(
+                        c, folder, out, keys, source_uidvalidity=uidv,
+                        source_uids=[uid for uid, _, _ in batch],
+                        translate_uids=[uid for uid, m, _ in batch if _inbox_matches_translation(m, cfg)],
+                    )
                 append_unseen(c, folder, out)
                 logger.info(f"已写入总结邮件: {subject}")
-                if mark_seen_after_summary:
+                if pending is None:
                     for uid, _, _ in batch:
                         mark_seen(c, folder, uid)
                 else:
-                    # 总结结果邮件已成功写入，此时才登记完成记录；翻译侧据此放行原件归档
-                    assert pending is not None
-                    summarized_inbox.update({k: pending['completed_at'] for k in pending['keys']})
-                    if not _save_summarized_inbox(summarized_inbox):
+                    if not _record_inbox_summary(summarized_inbox, pending):
                         raise OSError("摘要已写入，但完成记录未保存；保留恢复日志供下轮核对")
                     logger.info(f"已登记 INBOX 总结完成记录: {len(pending['keys'])} 封")
+                    _mark_inbox_summary_sources_seen(c, pending)
                     if not _write_inbox_state(_SUMMARIZED_INBOX_PENDING_PATH, {}):
                         raise OSError("摘要完成记录已保存，但恢复日志无法清空；暂停新增摘要")
-                    logger.info(f"INBOX 关键字总结通道保留原邮件未读: {len(batch)} 封")
                 # checkpoint after each batch
                 _meta['entries_written'] = len(submitted_entries)
                 _meta['last_update'] = datetime.now().isoformat(timespec='seconds')
@@ -1927,6 +1969,53 @@ def deeplx_translate_single(
     return ""
 
 
+def _inbox_matches_translation(msg, cfg: dict) -> bool:
+    translate_cfg = cfg.get('translate', {})
+    keywords = translate_cfg.get('inbox_keywords', ["相关研究汇总", "快讯汇总"])
+    froms = translate_cfg.get('inbox_from', ["scholaralerts-noreply@google.com"])
+    sub = decode_subject(msg)
+    sender = str(msg.get('From', ''))
+    return any(k in sub for k in keywords) or any(f in sender for f in froms)
+
+
+def _finish_queued_inbox_translation(records: dict, key: str, uid: int):
+    record = records.get(key)
+    if not isinstance(record, dict) or uid not in record.get('uids', []):
+        return
+    remaining = [u for u in record['uids'] if u != uid]
+    records[key] = {**record, 'uids': remaining} if remaining else record['completed_at']
+    if not _save_summarized_inbox(records):
+        logger.warning("INBOX 翻译交接状态未保存，下次运行将重新核对译文")
+
+
+def _queued_inbox_translation_targets(c, cfg: dict, excluded, records: dict):
+    """总结把原件标为已读后，只补扫交接中的 UID，不扫描其他已读邮件。"""
+    queued = [(key, record) for key, record in records.items() if isinstance(record, dict) and record.get('uids')]
+    if not queued:
+        return
+    status = c.select_folder('INBOX', readonly=True)
+    uidv = str(status.get(b'UIDVALIDITY') or status.get('UIDVALIDITY') or '') or _folder_uidvalidity(c, 'INBOX')
+    if not uidv:
+        raise OSError("无法确认 INBOX UIDVALIDITY，暂缓总结原件的待办翻译")
+    keys_by_uid = {uid: key for key, record in queued if record.get('uidvalidity') == uidv
+                   for uid in record['uids']}
+    if not keys_by_uid:
+        return
+    existing = c.get_flags(list(keys_by_uid))
+    for uid, key in keys_by_uid.items():
+        if uid not in existing:  # 用户可能已移动或删除原件
+            _finish_queued_inbox_translation(records, key, uid)
+            continue
+        raw = fetch_raw(c, uid)
+        msg = parse_message(raw)
+        current_key = _inbox_summary_key(msg, f"{cfg['imap']['email']}|INBOX|{uidv}|{uid}")
+        if (current_key != key or not pass_prefix(decode_subject(msg), excluded)
+                or not _inbox_matches_translation(msg, cfg)):
+            _finish_queued_inbox_translation(records, key, uid)
+            continue
+        yield 'INBOX', uid, msg
+
+
 def scan_translate_targets(c, cfg: dict, excluded_prefixes: Iterable[str]):
     translate_cfg = cfg.get('translate', {})
     folders = translate_cfg.get('folders', DEFAULT_TRANSLATE_FOLDERS)
@@ -1956,8 +2045,6 @@ def scan_translate_targets(c, cfg: dict, excluded_prefixes: Iterable[str]):
                 break
 
     # INBOX keyword channel
-    inbox_keywords = translate_cfg.get('inbox_keywords', ["相关研究汇总","快讯汇总"])  # defaults
-    inbox_froms = translate_cfg.get('inbox_from', ["scholaralerts-noreply@google.com"]) 
     uids = list_unseen(c, 'INBOX')
     logger.info("扫描 INBOX 关键字通道")
     for uid in uids:
@@ -1967,7 +2054,7 @@ def scan_translate_targets(c, cfg: dict, excluded_prefixes: Iterable[str]):
         if not pass_prefix(sub, excluded_prefixes):
             continue
         sender = str(msg.get('From', ''))
-        if any(k in sub for k in inbox_keywords) or any(f in sender for f in inbox_froms):
+        if _inbox_matches_translation(msg, cfg):
             logger.info(f"INBOX 关键字命中: {sub} (from={sender}, uid={uid})")
             yield ('INBOX', uid, msg)
 
@@ -2208,41 +2295,48 @@ def translate_job(cfg: dict):
     c = connect(imap['server'], imap['email'], imap['password'], port=imap.get('port',993), ssl=imap.get('ssl',True))
     try:
         summarized_inbox = _recover_inbox_summary(c, _load_summarized_inbox())
-        for folder, uid, msg in scan_translate_targets(c, cfg, excluded):
+        targets = chain(scan_translate_targets(c, cfg, excluded),
+                        _queued_inbox_translation_targets(c, cfg, excluded, summarized_inbox))
+        for folder, uid, msg in targets:
             sub = decode_subject(msg)
+            rec_key = None
+            if folder == 'INBOX' and _inbox_needs_summary(sub, cfg):
+                fallback_key = '' if msg.get('Message-ID') else f"{imap['email']}|INBOX|{_folder_uidvalidity(c, 'INBOX')}|{uid}"
+                rec_key = _inbox_summary_key(msg, fallback_key)
             logger.info(f"处理翻译邮件: {sub} | 文件夹={folder} | uid={uid}")
             html, text = pick_html_or_text(msg)
             if not html and text:
                 html = f"<html><body><pre>{text}</pre></body></html>"
             if not html:
                 logger.info("跳过空内容邮件，标记为已读")
-                mark_seen(c, folder, uid)
+                if rec_key is None:
+                    mark_seen(c, folder, uid)
+                else:
+                    logger.info("INBOX 待总结原件为空，保留原状态")
+                    _finish_queued_inbox_translation(summarized_inbox, rec_key, uid)
                 continue
 
-            def _defer_archive_for_summary() -> bool:
-                """INBOX 原件需要总结且尚未完成时暂缓清理，保留未读等待机器总结。"""
-                if folder != 'INBOX' or not _inbox_needs_summary(sub, cfg):
-                    return False
-                rec_key = _inbox_summary_key(msg, f"{imap['email']}|INBOX|{_folder_uidvalidity(c, 'INBOX')}|{uid}")
-                if rec_key in summarized_inbox:
-                    return False
-                logger.info(f"总结未完成，暂缓清理 INBOX 原件: {sub} (uid={uid})")
-                return True
+            def _finish_translation():
+                if rec_key is not None and rec_key not in summarized_inbox:
+                    logger.info(f"总结未完成，暂缓清理 INBOX 原件: {sub} (uid={uid})")
+                    return
+                mark_seen(c, folder, uid)
+                if delete_translated:
+                    try:
+                        dst = move_to_junk(c, folder, uid)
+                        logger.info(f"已移动原始邮件到 Junk: {sub} (uid={uid}, folder={dst})")
+                    except Exception as e:
+                        logger.info(f"移动原始邮件到 Junk 失败: {sub} (uid={uid}) -> {e}")
+                        return
+                if rec_key is not None:
+                    _finish_queued_inbox_translation(summarized_inbox, rec_key, uid)
 
             # idempotency: skip if already handled（若未开启 force_retranslate）
             orig_msgid = msg.get('Message-ID') or ''
             if not force_retranslate:
                 if orig_msgid and has_linked_reply(c, folder, orig_msgid, pref.get('translate','[机器翻译]')):
                     logger.info("跳过已翻译邮件（幂等检查）")
-                    if _defer_archive_for_summary():
-                        continue
-                    mark_seen(c, folder, uid)
-                    if delete_translated:
-                        try:
-                            dst = move_to_junk(c, folder, uid)
-                            logger.info(f"已移动原始邮件到 Junk: {sub} (uid={uid}, folder={dst})")
-                        except Exception as e:
-                            logger.info(f"移动原始邮件到 Junk 失败: {sub} (uid={uid}) -> {e}")
+                    _finish_translation()
                     continue
 
             # Per-mail memo: reuse successful translations for identical source text
@@ -2358,15 +2452,7 @@ def translate_job(cfg: dict):
             target_folder = folder or 'INBOX'
             append_unseen(c, target_folder, out)
             logger.info(f"已写入翻译邮件: {new_subject}")
-            if _defer_archive_for_summary():
-                continue
-            mark_seen(c, target_folder, uid)
-            if delete_translated:
-                try:
-                    dst = move_to_junk(c, target_folder, uid)
-                    logger.info(f"已移动原始邮件到 Junk: {sub} (uid={uid}, folder={dst})")
-                except Exception as e:
-                    logger.info(f"移动原始邮件到 Junk 失败: {sub} (uid={uid}) -> {e}")
+            _finish_translation()
     finally:
         try:
             c.logout()
